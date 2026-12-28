@@ -4,6 +4,7 @@ const http = require('node:http'), fs = require('node:fs'), path = require('node
 const V = require('./lib/views'), openDb = require('./lib/db');
 const E = process.env, PROD = E.NODE_ENV === 'production', HOPS = E.TRUST_PROXY === undefined ? (PROD ? 1 : 0) : Number(E.TRUST_PROXY);
 // On hosts behind Cloudflare, such as Render, this header holds the real visitor address. Leave it unset anywhere else.
+const OWN = URL.canParse(E.RENDER_EXTERNAL_URL || '') ? new URL(E.RENDER_EXTERNAL_URL) : null;
 const IPH = (E.CLIENT_IP_HEADER || '').toLowerCase();
 const DATA = E.DATA_DIR || path.join(__dirname, 'data'), PUB = path.join(__dirname, 'public');
 const db = openDb(DATA), scrypt = promisify(crypto.scrypt);
@@ -309,7 +310,8 @@ async function handle(req, res) {
   try {
     const host = req.headers.host || 'localhost';
     try { c.url = new URL(req.url, 'http://local'); c.path = c.url.pathname; } catch { c.url = new URL('http://local/'); throw new Stop(400, 'Bad address.'); }
-    c.site = (E.SITE_URL || 'http://' + host).replace(/\/+$/, '');
+    // On Render's own address, links use that address. On howudey.com they use SITE_URL.
+    c.site = (OWN && OWN.host === host ? OWN.origin : E.SITE_URL || 'http://' + host).replace(/\/+$/, '');
     const s = STATIC.get(c.path);
     if (s && c.method === 'GET') { res.writeHead(200, { ...HEAD, 'Content-Type': s.type, 'Content-Length': s.body.length, 'Cache-Control': c.url.search || /woff2|jpg/.test(c.path) ? 'public, max-age=31536000, immutable' : 'public, max-age=3600' }); return res.end(req.method === 'HEAD' ? undefined : s.body); }
     const xff = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean); c.ip = (IPH && String(req.headers[IPH] || '').trim()) || (HOPS && xff[Math.max(0, xff.length - HOPS)]) || req.socket.remoteAddress;

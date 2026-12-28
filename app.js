@@ -53,3 +53,13 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').cat
     };
   }
 }
+
+// Share menu: copy the link, or open the phone's own share list (Instagram, TikTok, Snapchat and the rest).
+document.querySelectorAll('[data-copy]').forEach((b) => {
+  b.hidden = false;
+  b.onclick = async () => {
+    try { await navigator.clipboard.writeText(b.dataset.copy); b.textContent = 'Link copied'; setTimeout(() => { b.textContent = 'Copy link'; }, 2500); }
+    catch { const i = document.createElement('input'); i.value = b.dataset.copy; i.readOnly = true; i.setAttribute('aria-label', 'Link'); b.replaceWith(i); i.select(); }
+  };
+});
+if (navigator.share) document.querySelectorAll('[data-share]').forEach((b) => { b.hidden = false; b.onclick = () => navigator.share({ title: b.dataset.text, text: b.dataset.text, url: b.dataset.share }).catch(() => {}); });
