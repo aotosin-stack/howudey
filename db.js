@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS story_comments(id INTEGER PRIMARY KEY, story_id INTEG
 CREATE INDEX IF NOT EXISTS story_comments_story ON story_comments(story_id);
 CREATE TABLE IF NOT EXISTS subscribers(email TEXT PRIMARY KEY COLLATE NOCASE, token TEXT NOT NULL UNIQUE, created INTEGER NOT NULL);
 `);
+  // Added later: remembers when a story was changed.
+  if (!raw.prepare('PRAGMA table_info(stories)').all().some((c) => c.name === 'edited')) raw.exec('ALTER TABLE stories ADD COLUMN edited INTEGER');
   const cache = new Map();
   const prep = (sql) => { let s = cache.get(sql); if (!s) cache.set(sql, (s = raw.prepare(sql))); return s; };
   return {

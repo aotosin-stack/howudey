@@ -269,13 +269,19 @@ const POST = {
     }
     throw new Stop(422, 'Unknown action.');
   },
-  '/admin/story': (c, f) => { boss(c); go(c, '/stories/' + db.run('INSERT INTO stories(title,cat,img,body,created) VALUES(?,?,?,?,?)', need(f.title, 5, 120, 'Headline'), pick(f.cat, Object.keys(V.CATS), 'topic'), pick(f.img, Object.keys(V.IMGS), 'picture'), need(f.body, 20, 20000, 'Story'), now()).lastInsertRowid); },
+  '/admin/story': (c, f) => { boss(c); const i = f.id ? id(f.id) : 0; if (i && !db.get('SELECT 1 FROM stories WHERE id=?', i)) throw new Stop(404, 'That story no dey again.');
+    return again(c, (e) => V.editStory(c, { ...f, id: i || '' }, e), () => {
+      const v = [need(f.title, 5, 120, 'Headline').replace(/\n/g, ' '), pick(f.cat, Object.keys(V.CATS), 'topic'), pick(f.img, Object.keys(V.IMGS), 'picture'), need(f.body, 20, 20000, 'Story')];
+      if (i) { db.run('UPDATE stories SET title=?,cat=?,img=?,body=?,edited=? WHERE id=?', ...v, now(), i); return go(c, '/stories/' + i); }
+      go(c, '/stories/' + db.run('INSERT INTO stories(title,cat,img,body,created) VALUES(?,?,?,?,?)', ...v, now()).lastInsertRowid);
+    }); },
   '/admin/backup': (c) => { boss(c); const p = path.join(DATA, `backup-${token()}.db`); try { db.raw.exec(`VACUUM INTO '${p.replace(/'/g, "''")}'`); c.type = 'application/octet-stream'; c.file = `howudey-${lagosDay()}.db`; return fs.readFileSync(p); } finally { fs.rmSync(p, { force: true }); } },
   '/admin/subscribers': (c) => { boss(c); c.type = 'text/csv; charset=utf-8'; c.file = 'subscribers.csv'; const q = (s) => '"' + (/^[=+\-@]/.test(s) ? "'" : '') + s.replace(/"/g, '""') + '"'; return 'email,unsubscribe_link\n' + db.all('SELECT * FROM subscribers ORDER BY created').map((s) => `${q(s.email)},${c.site}/unsubscribe/${s.token}`).join('\n'); }
 };
 function dynamic(c) {
   let m;
   if ((m = /^\/t\/(\d+)$/.exec(c.path))) return topicPage(c, id(m[1]));
+  if ((m = /^\/stories\/(\d+)\/edit$/.exec(c.path))) { boss(c); const x = db.get('SELECT * FROM stories WHERE id=?', id(m[1])); if (!x) throw new Stop(404, 'That story no dey again.'); return V.editStory(c, x); }
   if ((m = /^\/stories\/(\d+)$/.exec(c.path))) return storyPage(c, id(m[1]));
   if ((m = /^\/jobs\/(\d+)$/.exec(c.path))) { const j = db.get('SELECT * FROM jobs WHERE id=?', id(m[1])); if (j && j.status === 'live' && j.expires < now()) j.status = 'closed'; if (j && (j.status === 'live' || (c.user && (c.user.role === 'admin' || c.user.id === j.user_id)))) return V.job(c, { j, saved: !!db.get('SELECT 1 FROM saves WHERE user_id=? AND job_id=?', uid(c), j.id) }); }
   if ((m = /^\/market\/(\d+)$/.exec(c.path))) { const a = db.get('SELECT a.*,u.name,u.created joined FROM ads a JOIN users u ON u.id=a.user_id WHERE a.id=?', id(m[1])); if (a && a.status === 'live' && a.expires < now()) a.status = 'expired'; if (a && (a.status === 'live' || (c.user && (c.user.role === 'admin' || c.user.id === a.user_id)))) return V.ad(c, a); }
