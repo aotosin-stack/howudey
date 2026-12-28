@@ -3,6 +3,8 @@
 const http = require('node:http'), fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto'), { promisify } = require('node:util');
 const V = require('./lib/views'), openDb = require('./lib/db');
 const E = process.env, PROD = E.NODE_ENV === 'production', HOPS = E.TRUST_PROXY === undefined ? (PROD ? 1 : 0) : Number(E.TRUST_PROXY);
+// On hosts behind Cloudflare, such as Render, this header holds the real visitor address. Leave it unset anywhere else.
+const IPH = (E.CLIENT_IP_HEADER || '').toLowerCase();
 const DATA = E.DATA_DIR || path.join(__dirname, 'data'), PUB = path.join(__dirname, 'public');
 const db = openDb(DATA), scrypt = promisify(crypto.scrypt);
 const HOUR = 36e5, DAY = 24 * HOUR, now = Date.now;
@@ -227,7 +229,7 @@ async function handle(req, res) {
     c.site = (E.SITE_URL || 'http://' + host).replace(/\/+$/, '');
     const s = STATIC.get(c.path);
     if (s && c.method === 'GET') { res.writeHead(200, { ...HEAD, 'Content-Type': s.type, 'Content-Length': s.body.length, 'Cache-Control': c.url.search || /woff2|jpg/.test(c.path) ? 'public, max-age=31536000, immutable' : 'public, max-age=3600' }); return res.end(req.method === 'HEAD' ? undefined : s.body); }
-    const xff = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean); c.ip = (HOPS && xff[Math.max(0, xff.length - HOPS)]) || req.socket.remoteAddress;
+    const xff = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean); c.ip = (IPH && String(req.headers[IPH] || '').trim()) || (HOPS && xff[Math.max(0, xff.length - HOPS)]) || req.socket.remoteAddress;
     for (const p of (req.headers.cookie || '').split(';')) { const i = p.indexOf('='); if (i > 0) c.cookies[p.slice(0, i).trim()] = p.slice(i + 1).trim(); }
     if (c.cookies.hud_s) c.user = db.get('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>? AND u.banned=0', sha(c.cookies.hud_s), now()) || null;
     if (c.method === 'GET') out = await (Object.hasOwn(GET, c.path) ? GET[c.path](c) : dynamic(c));
@@ -262,7 +264,7 @@ async function start() {
   if (boss && !db.get('SELECT 1 FROM topics') && db.raw.prepare('PRAGMA user_version').get().user_version === 0) { for (const [cat, t, b, p] of require('./lib/starters')) db.run('INSERT INTO topics(user_id,cat,title,body,poll,created) VALUES(?,?,?,?,?,?)', boss.id, cat, t, b, p ? JSON.stringify(p) : null, now()); db.raw.exec('PRAGMA user_version=1'); }
   tidy(); setInterval(tidy, 10 * 60e3).unref();
   const server = http.createServer((q, r) => handle(q, r).catch((e) => { console.error(e); if (!r.headersSent) r.writeHead(500); r.end(); }));
-  server.requestTimeout = 30e3; server.listen(Number(E.PORT) || 3000, () => console.log('HowUDey is running on port ' + server.address().port));
+  server.requestTimeout = 30e3; server.listen(Number(E.PORT) || 3000, E.HOST || undefined, () => console.log('HowUDey is running on port ' + server.address().port));
   const stop = () => { server.close(() => { db.raw.close(); process.exit(0); }); server.closeIdleConnections(); setTimeout(() => process.exit(0), 5000).unref(); }; process.on('SIGTERM', stop); process.on('SIGINT', stop);
 }
 start().catch((e) => { console.error(e.message); process.exit(1); });

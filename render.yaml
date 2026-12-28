@@ -4,7 +4,7 @@ services:
     runtime: node
     region: frankfurt
     plan: starter
-    buildCommand: "true"
+    buildCommand: node arrange.js
     startCommand: npm start
     healthCheckPath: /health
     disk: { name: data, mountPath: /data, sizeGB: 1 }
@@ -12,6 +12,7 @@ services:
       - { key: NODE_ENV, value: production }
       - { key: DATA_DIR, value: /data }
       - { key: SITE_URL, value: https://howudey.com }
+      - { key: CLIENT_IP_HEADER, value: cf-connecting-ip }
       - { key: ADMIN_EMAIL, sync: false }
       - { key: ADMIN_PASSWORD, sync: false }
       - { key: CONTACT_EMAIL, sync: false }
