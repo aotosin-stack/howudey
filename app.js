@@ -24,3 +24,32 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').cat
   addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); if (ok) offer('Put HowUDey on your phone. It opens like an app.', 'Add it', () => e.prompt()); });
   if (ok && /iPhone|iPod/.test(navigator.userAgent)) offer('Put HowUDey on your phone: tap Share, then "Add to Home Screen".');
 }
+
+// Ad photos: make them small on the phone before sending, to save data.
+{
+  const f = document.getElementById('adform');
+  if (f && window.createImageBitmap) {
+    const box = f.querySelector('.photos'), pick = f.querySelector('#pics'), row = f.querySelector('.thumbs'), list = [];
+    box.hidden = false;
+    const draw = () => {
+      row.replaceChildren(...list.map((p, i) => { const d = document.createElement('div'), b = document.createElement('button'); b.type = 'button'; b.textContent = 'Remove'; b.setAttribute('aria-label', 'Remove photo ' + (i + 1)); b.onclick = () => { list.splice(i, 1); draw(); }; const im = new Image(); im.alt = 'Photo ' + (i + 1); im.src = 'data:image/jpeg;base64,' + p.replace(/-/g, '+').replace(/_/g, '/'); d.append(im, b); return d; }));
+      f.querySelectorAll('input[name^=photo]').forEach((x) => x.remove());
+      list.forEach((p, i) => { const h = document.createElement('input'); h.type = 'hidden'; h.name = 'photo' + (i + 1); h.value = p; f.append(h); });
+    };
+    f.querySelectorAll('.kept').forEach((x) => { list.push(x.value); x.remove(); }); draw();
+    const shrink = async (file) => {
+      const bmp = await createImageBitmap(file);
+      for (const [size, q] of [[1280, .8], [1100, .7], [900, .6], [700, .5]]) {
+        const k = Math.min(1, size / Math.max(bmp.width, bmp.height)), c = document.createElement('canvas'); c.width = Math.max(1, Math.round(bmp.width * k)); c.height = Math.max(1, Math.round(bmp.height * k));
+        const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(bmp, 0, 0, c.width, c.height);
+        const s = c.toDataURL('image/jpeg', q).split(',')[1]; if (s.length * .75 < 440e3) return s.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      }
+      throw new Error('too big');
+    };
+    pick.onchange = async () => {
+      const files = [...pick.files], btn = f.querySelector('button.btn'); pick.value = ''; let bad = 0; btn.disabled = true;
+      for (const x of files) { if (list.length >= 4) { bad++; continue; } try { list.push(await shrink(x)); } catch { bad++; } }
+      btn.disabled = false; draw(); if (bad) row.append(Object.assign(document.createElement('p'), { textContent: list.length >= 4 ? 'You can add 4 photos.' : 'One photo could not be opened. Try another.' }));
+    };
+  }
+}

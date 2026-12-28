@@ -7,7 +7,7 @@ addEventListener('fetch', (e) => {
   const r = e.request, u = new URL(r.url);
   if (r.method !== 'GET' || u.origin !== location.origin) return;
   if (r.mode === 'navigate') return e.respondWith(fetch(r).catch(() => new Response(OFFLINE, { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } })));
-  if (!/\.(css|js|jpg|woff2)$/.test(u.pathname) || u.pathname === '/sw.js') return;
+  if (!/\.(css|js|jpg|woff2)$/.test(u.pathname) || u.pathname === '/sw.js' || u.pathname.startsWith('/photos/')) return;
   e.respondWith((async () => {
     const c = await caches.open(STORE), hit = await c.match(r); if (hit) return hit;
     const res = await fetch(r);

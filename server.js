@@ -37,6 +37,39 @@ function jobList({ q = '', place = '', n = 20, p = 1 }) {
   if (q) { const x = q.toLowerCase(); w += ' AND ' + has(['title', 'company', 'about', 'need']); a.push(x, x, x, x); }
   return db.all(`SELECT * FROM jobs WHERE ${w} ORDER BY created DESC,id DESC LIMIT ? OFFSET ?`, ...a, n + 1, (p - 1) * n);
 }
+// Buy & Sell. Photos are small JPEG files in DATA_DIR/photos; the browser shrinks them before sending.
+const PICS = path.join(DATA, 'photos'), PIC = /^[\w-]{22}\.jpg$/, PIC_MAX = 450e3, PICS_MAX = 700e6; fs.mkdirSync(PICS, { recursive: true });
+const wipe = (names) => { for (const n of names) if (PIC.test(n)) fs.rmSync(path.join(PICS, n), { force: true }); };
+// Checks that the file is a real JPEG and removes hidden details such as where the photo was taken.
+function cleanJpeg(b) {
+  if (b.length < 100 || b.length > PIC_MAX || b[0] !== 0xff || b[1] !== 0xd8) return null;
+  const out = [b.subarray(0, 2)]; let i = 2, size = false;
+  while (i + 4 <= b.length) {
+    if (b[i] !== 0xff) return null;
+    const m = b[i + 1], n = b.readUInt16BE(i + 2); if (n < 2 || i + 2 + n > b.length) return null;
+    if (m === 0xda) { const end = b.lastIndexOf(Buffer.from([0xff, 0xd9])); if (!size || end < i) return null; out.push(b.subarray(i, end + 2)); return Buffer.concat(out); }
+    if (m >= 0xc0 && m <= 0xc2) { const h = b.readUInt16BE(i + 5), w = b.readUInt16BE(i + 7); if (!w || !h || w > 2000 || h > 2000) return null; size = true; }
+    if (!((m >= 0xe1 && m <= 0xef) || m === 0xfe)) out.push(b.subarray(i, i + 2 + n));
+    i += 2 + n;
+  }
+  return null;
+}
+function savePhotos(f) {
+  const good = [];
+  for (let n = 1; n <= 4; n++) { const v = f['photo' + n]; if (!v) continue; const b = /^[\w-]+$/.test(v) && cleanJpeg(Buffer.from(v, 'base64url')); if (!b) throw new Stop(422, 'One photo did not work. Remove it and choose another.'); good.push(b); }
+  if (good.length && fs.readdirSync(PICS).length * 150e3 > PICS_MAX) throw new Stop(422, 'We have no space for photos right now. Post without photos, or try again tomorrow.');
+  return good.map((b) => { const name = crypto.randomBytes(16).toString('base64url') + '.jpg'; fs.writeFileSync(path.join(PICS, name), b, { mode: 0o600 }); return name; });
+}
+const phone = (v) => { let s = str(v, 30).replace(/[\s().-]/g, ''); if (/^0[789]\d{9}$/.test(s)) s = '+234' + s.slice(1); else if (/^234[789]\d{9}$/.test(s)) s = '+' + s; if (!/^\+[1-9]\d{8,14}$/.test(s)) throw new Stop(422, 'Check the WhatsApp number. Use 0803 123 4567, or start with + and your country code.'); return s; };
+// A member's first three ads are checked by hand. After that, new ads go live at once unless one was rejected.
+const trusted = (u) => db.get("SELECT count(*) n FROM ads WHERE user_id=? AND approved=1", u).n >= 3 && !db.get("SELECT 1 FROM ads WHERE user_id=? AND status='rejected'", u);
+function adList({ q = '', cat = '', place = '', n = 20, p = 1 }) {
+  const a = [now()]; let w = "status='live' AND expires>?";
+  if (cat) { w += ' AND cat=?'; a.push(cat); }
+  if (place) { w += ' AND place=?'; a.push(place); }
+  if (q) { const x = q.toLowerCase(); w += ' AND ' + has(['title', 'about']); a.push(x, x); }
+  return db.all(`SELECT * FROM ads WHERE ${w} ORDER BY created DESC,id DESC LIMIT ? OFFSET ?`, ...a, n + 1, (p - 1) * n);
+}
 function moodData(c) {
   const day = lagosDay(), counts = V.MOODS.map(() => 0);
   for (const r of db.all('SELECT mood,count(*) n FROM moods WHERE day=? GROUP BY mood', day)) counts[r.mood] = r.n;
@@ -58,14 +91,17 @@ function signIn(c, userId) { const t = token(); db.run('INSERT INTO sessions VAL
 const go = (c, to) => { c.redirect = to; };
 const member = (c) => { if (!c.user) { const f = c.form?.id; throw Object.assign(new Stop(401, ''), { next: c.method === 'GET' ? c.url.pathname + c.url.search : c.form?.back ? local(c.form.back) : (c.path === '/comment' || c.path === '/poll') && /^\d+$/.test(f) ? '/t/' + f : c.path === '/save' && /^\d+$/.test(f) ? '/jobs/' + f : '/' }); } return c.user; };
 const boss = (c) => { if (member(c).role !== 'admin') throw new Stop(404, 'That page no dey.'); };
-const KIND = { topic: 'topics', comment: 'comments', job: 'jobs' };
+const KIND = { topic: 'topics', comment: 'comments', job: 'jobs', ad: 'ads' };
 const target = (f, kinds) => { const k = pick(f.kind, kinds, 'type'), i = id(f.id), x = db.get(`SELECT * FROM ${KIND[k]} WHERE id=?`, i); if (!x) throw new Stop(404, 'That post no dey again.'); return [k, i, x]; };
-const visible = (c, k, x) => { if (k === 'job' ? x.status !== 'live' : x.hidden || (k === 'comment' && db.get('SELECT hidden FROM topics WHERE id=?', x.topic_id).hidden)) throw new Stop(404, 'That post no dey again.'); };
+const listed = (k) => k === 'job' || k === 'ad'; // these have a status; topics and comments have a hidden flag
+const visible = (c, k, x) => { if (listed(k) ? x.status !== 'live' : x.hidden || (k === 'comment' && db.get('SELECT hidden FROM topics WHERE id=?', x.topic_id).hidden)) throw new Stop(404, 'That post no dey again.'); };
 function drop(k, i) {
+  const pics = k === 'ad' ? JSON.parse(db.get('SELECT photos FROM ads WHERE id=?', i)?.photos || '[]') : [];
   db.tx(() => {
     if (k === 'topic') for (const x of db.all('SELECT id FROM comments WHERE topic_id=?', i)) { db.run("DELETE FROM votes WHERE kind='comment' AND target=?", x.id); db.run("DELETE FROM reports WHERE kind='comment' AND target=?", x.id); }
     db.run('DELETE FROM votes WHERE kind=? AND target=?', k, i); db.run('DELETE FROM reports WHERE kind=? AND target=?', k, i); db.run(`DELETE FROM ${KIND[k]} WHERE id=?`, i);
   });
+  wipe(pics);
 }
 function topicPage(c, i, error, draft) {
   const t = db.get(`SELECT ${F} FROM topics t JOIN users u ON u.id=t.user_id WHERE t.id=?`, uid(c), i);
@@ -75,18 +111,20 @@ function topicPage(c, i, error, draft) {
   if (t.poll) { const o = JSON.parse(t.poll); poll = { opts: o, counts: o.map(() => 0), mine: db.get('SELECT opt FROM pollvotes WHERE topic_id=? AND user_id=?', i, uid(c))?.opt }; for (const r of db.all('SELECT opt,count(*) n FROM pollvotes WHERE topic_id=? GROUP BY opt', i)) poll.counts[r.opt] = r.n; }
   return V.topic(c, { t, comments, poll, error, draft });
 }
-const me = (c, x = {}) => V.account(c, { ...x, saved: db.all("SELECT j.* FROM saves s JOIN jobs j ON j.id=s.job_id WHERE s.user_id=? AND j.status='live' ORDER BY j.id DESC", c.user.id), jobs: db.all('SELECT * FROM jobs WHERE user_id=? ORDER BY id DESC LIMIT 50', c.user.id), topics: db.all('SELECT id,title FROM topics WHERE user_id=? ORDER BY id DESC LIMIT 50', c.user.id) });
+const me = (c, x = {}) => V.account(c, { ...x, saved: db.all("SELECT j.* FROM saves s JOIN jobs j ON j.id=s.job_id WHERE s.user_id=? AND j.status='live' ORDER BY j.id DESC", c.user.id), jobs: db.all('SELECT * FROM jobs WHERE user_id=? ORDER BY id DESC LIMIT 50', c.user.id), topics: db.all('SELECT id,title FROM topics WHERE user_id=? ORDER BY id DESC LIMIT 50', c.user.id), ads: db.all('SELECT * FROM ads WHERE user_id=? ORDER BY id DESC LIMIT 50', c.user.id).map((x) => ({ ...x, status: x.status === 'live' && x.expires < now() ? 'expired' : x.status })) });
 // Shows the form again with what the person typed when something is wrong.
 const again = (c, view, fn) => { const bad = (e) => { if (!(e instanceof Stop) || ![422, 429].includes(e.code)) throw e; c.status = e.code; return view(e.message); }; try { const r = fn(); return r instanceof Promise ? r.catch(bad) : r; } catch (e) { return bad(e); } };
 
 const GET = {
-  '/': (c) => { const hot = topics(c, { n: 5 }); return V.home(c, { hot: hot.slice(0, 4), lead: hot[0], mood: moodData(c), jobs: jobList({ n: 3 }).slice(0, 3), stories: db.all('SELECT * FROM stories ORDER BY id DESC LIMIT 4') }); },
+  '/': (c) => { const hot = topics(c, { n: 5 }); return V.home(c, { hot: hot.slice(0, 4), lead: hot[0], mood: moodData(c), jobs: jobList({ n: 3 }).slice(0, 3), ads: adList({ n: 4 }).slice(0, 4), stories: db.all('SELECT * FROM stories ORDER BY id DESC LIMIT 4') }); },
   '/community': (c) => { const s = c.url.searchParams, cat = V.CATS[s.get('c')] ? s.get('c') : '', q = str(s.get('q'), 80), sort = s.get('s') === 'new' ? 'new' : 'hot', p = pageNo(c), r = topics(c, { cat, q, sort, p }); return V.community(c, { cat, q, sort, p, topics: r.slice(0, 20), more: r.length > 20 }); },
   '/new': (c) => { member(c); return V.newTopic(c, { cat: c.url.searchParams.get('c') }); },
   '/jobs': (c) => { const s = c.url.searchParams, q = str(s.get('q'), 80), place = V.PLACES.includes(s.get('place')) ? s.get('place') : '', p = pageNo(c), r = jobList({ q, place, p }); return V.jobs(c, { q, place, p, jobs: r.slice(0, 20), more: r.length > 20 }); },
   '/jobs/new': (c) => { member(c); return V.newJob(c); },
+  '/market': (c) => { const s = c.url.searchParams, q = str(s.get('q'), 80), cat = Object.hasOwn(V.ADCATS, s.get('cat') || '') ? s.get('cat') : '', place = V.ADPLACES.includes(s.get('place')) ? s.get('place') : '', p = pageNo(c), r = adList({ q, cat, place, p }); return V.market(c, { q, cat, place, p, ads: r.slice(0, 20), more: r.length > 20 }); },
+  '/market/new': (c) => { member(c); return V.newAd(c); },
   '/stories': (c) => V.stories(c, db.all('SELECT * FROM stories ORDER BY id DESC LIMIT 60')),
-  '/search': (c) => { const q = str(c.url.searchParams.get('q'), 80); return V.search(c, { q, topics: q ? topics(c, { q }).slice(0, 20) : [], jobs: q ? jobList({ q }).slice(0, 20) : [] }); },
+  '/search': (c) => { const q = str(c.url.searchParams.get('q'), 80); return V.search(c, { q, topics: q ? topics(c, { q }).slice(0, 20) : [], jobs: q ? jobList({ q }).slice(0, 20) : [], ads: q ? adList({ q, n: 8 }).slice(0, 8) : [] }); },
   '/join': (c) => c.user ? go(c, '/account') : V.auth(c, 'join', { next: local(c.url.searchParams.get('next')) }),
   '/login': (c) => c.user ? go(c, '/account') : V.auth(c, 'login', { next: local(c.url.searchParams.get('next')) }),
   '/account': (c) => { member(c); return me(c); },
@@ -94,15 +132,15 @@ const GET = {
   '/rules': V.rules, '/privacy': V.privacy, '/terms': V.terms,
   '/admin': (c) => { boss(c); return adminPage(c); },
   '/robots.txt': (c) => { c.type = 'text/plain; charset=utf-8'; return `User-agent: *\nDisallow: /admin\nDisallow: /account\nDisallow: /search\nSitemap: ${c.site}/sitemap.xml\n`; },
-  '/sitemap.xml': (c) => { c.type = 'application/xml'; const u = ['/', '/community', '/jobs', '/stories', '/rules', ...db.all('SELECT id FROM topics WHERE hidden=0 ORDER BY id DESC LIMIT 5000').map((t) => '/t/' + t.id), ...db.all("SELECT id FROM jobs WHERE status='live' AND expires>? LIMIT 5000", now()).map((t) => '/jobs/' + t.id), ...db.all('SELECT id FROM stories LIMIT 5000').map((t) => '/stories/' + t.id)]; return `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${u.map((x) => `<url><loc>${c.site}${x}</loc></url>`).join('')}</urlset>`; },
+  '/sitemap.xml': (c) => { c.type = 'application/xml'; const u = ['/', '/community', '/jobs', '/market', '/stories', '/rules', ...db.all('SELECT id FROM topics WHERE hidden=0 ORDER BY id DESC LIMIT 5000').map((t) => '/t/' + t.id), ...db.all("SELECT id FROM jobs WHERE status='live' AND expires>? LIMIT 5000", now()).map((t) => '/jobs/' + t.id), ...db.all("SELECT id FROM ads WHERE status='live' AND expires>? LIMIT 5000", now()).map((t) => '/market/' + t.id), ...db.all('SELECT id FROM stories LIMIT 5000').map((t) => '/stories/' + t.id)]; return `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${u.map((x) => `<url><loc>${c.site}${x}</loc></url>`).join('')}</urlset>`; },
   '/health': (c) => { db.get('SELECT 1'); c.type = 'text/plain'; return 'ok'; }
 };
 function adminPage(c, msg) {
   const n = (s, ...a) => db.get('SELECT count(*) n FROM ' + s, ...a).n, m = str(c.url.searchParams.get('m'), 100);
-  const reports = db.all('SELECT kind,target,count(*) n FROM reports WHERE done=0 GROUP BY kind,target ORDER BY n DESC LIMIT 100').map((r) => { const x = db.get(`SELECT x.*,u.name uname,u.id uid FROM ${KIND[r.kind]} x JOIN users u ON u.id=x.user_id WHERE x.id=?`, r.target); return x && { ...r, uid: x.uid, name: x.uname, hidden: r.kind === 'job' ? x.status !== 'live' : x.hidden, text: (r.kind === 'comment' ? x.body : x.title).slice(0, 300), link: r.kind === 'comment' ? `/t/${x.topic_id}#c${x.id}` : r.kind === 'job' ? '/jobs/' + x.id : '/t/' + x.id }; }).filter(Boolean);
+  const reports = db.all('SELECT kind,target,count(*) n FROM reports WHERE done=0 GROUP BY kind,target ORDER BY n DESC LIMIT 100').map((r) => { const x = db.get(`SELECT x.*,u.name uname,u.id uid FROM ${KIND[r.kind]} x JOIN users u ON u.id=x.user_id WHERE x.id=?`, r.target); return x && { ...r, uid: x.uid, name: x.uname, hidden: listed(r.kind) ? x.status !== 'live' : x.hidden, text: (r.kind === 'comment' ? x.body : x.title).slice(0, 300), link: r.kind === 'comment' ? `/t/${x.topic_id}#c${x.id}` : r.kind === 'job' ? '/jobs/' + x.id : r.kind === 'ad' ? '/market/' + x.id : '/t/' + x.id }; }).filter(Boolean);
   return V.admin(c, { msg, m, members: m ? db.all(`SELECT * FROM users WHERE email IS NOT NULL AND ${has(['name', 'email'])} LIMIT 20`, m.toLowerCase(), m.toLowerCase()) : [], reports,
     n: { users: n('users WHERE email IS NOT NULL'), topics: n('topics'), comments: n('comments'), jobs: n("jobs WHERE status='live' AND expires>?", now()), moods: n('moods WHERE day=?', lagosDay()), subs: n('subscribers') },
-    pending: db.all("SELECT j.*,u.name,u.email FROM jobs j JOIN users u ON u.id=j.user_id WHERE status='pending' ORDER BY j.id LIMIT 100"), stories: db.all('SELECT id,title FROM stories ORDER BY id DESC LIMIT 30') });
+    pending: db.all("SELECT j.*,u.name,u.email FROM jobs j JOIN users u ON u.id=j.user_id WHERE status='pending' ORDER BY j.id LIMIT 100"), pendingAds: db.all("SELECT a.*,u.name,u.email FROM ads a JOIN users u ON u.id=a.user_id WHERE status='pending' ORDER BY a.id LIMIT 100"), stories: db.all('SELECT id,title FROM stories ORDER BY id DESC LIMIT 30') });
 }
 
 const POST = {
@@ -150,6 +188,7 @@ const POST = {
     if (c.user.role === 'admin') { c.status = 422; return me(c, { error: 'The admin account cannot be deleted here.' }); }
     if (!await check(String(f.password || ''), c.user.pass)) { c.status = 422; return me(c, { error: 'Password is not correct.' }); }
     const u = c.user.id;
+    for (const a of db.all('SELECT id FROM ads WHERE user_id=?', u)) drop('ad', a.id);
     db.tx(() => { for (const j of db.all('SELECT id FROM jobs WHERE user_id=?', u)) db.run("DELETE FROM reports WHERE kind='job' AND target=?", j.id); for (const t of ['jobs', 'saves', 'votes', 'pollvotes', 'reports', 'sessions', 'resets']) db.run(`DELETE FROM ${t} WHERE user_id=?`, u); db.run('DELETE FROM subscribers WHERE email=?', c.user.email); db.run("UPDATE users SET email=NULL,pass=NULL,name='Former member '||id WHERE id=?", u); });
     cookie(c, 'hud_s', '', 0); c.user = null; return V.note(c, 'Account deleted', 'Go well. You can come back any time.', ['/', 'Go home']);
   },
@@ -169,10 +208,10 @@ const POST = {
   '/report': (c, f) => {
     member(c); const [k, i, x] = target(f, Object.keys(KIND)); visible(c, k, x); limit('report:' + c.user.id, 30, HOUR);
     db.run('INSERT OR IGNORE INTO reports(kind,target,user_id,created) VALUES(?,?,?,?)', k, i, c.user.id, now());
-    if (db.get('SELECT count(*) n FROM reports WHERE kind=? AND target=? AND done=0', k, i).n >= 5) db.run(k === 'job' ? "UPDATE jobs SET status='pending' WHERE id=?" : `UPDATE ${KIND[k]} SET hidden=1 WHERE id=?`, i);
-    return V.note(c, 'Thank you', 'We will check it.', [k === 'job' ? '/jobs' : '/community', 'Continue']);
+    if (db.get('SELECT count(*) n FROM reports WHERE kind=? AND target=? AND done=0', k, i).n >= 5) db.run(listed(k) ? `UPDATE ${KIND[k]} SET status='pending' WHERE id=?` : `UPDATE ${KIND[k]} SET hidden=1 WHERE id=?`, i);
+    return V.note(c, 'Thank you', 'We will check it.', [k === 'job' ? '/jobs' : k === 'ad' ? '/market' : '/community', 'Continue']);
   },
-  '/delete': (c, f) => { member(c); const [k, i, x] = target(f, Object.keys(KIND)); if (x.user_id !== c.user.id && c.user.role !== 'admin') throw new Stop(403, 'That one no be your own.'); drop(k, i); go(c, k === 'comment' ? '/t/' + x.topic_id : k === 'job' ? '/jobs' : '/community'); },
+  '/delete': (c, f) => { member(c); const [k, i, x] = target(f, Object.keys(KIND)); if (x.user_id !== c.user.id && c.user.role !== 'admin') throw new Stop(403, 'That one no be your own.'); drop(k, i); go(c, k === 'comment' ? '/t/' + x.topic_id : k === 'job' ? '/jobs' : k === 'ad' ? '/market' : '/community'); },
   '/save': (c, f) => { member(c); const i = id(f.id), j = db.get('SELECT status FROM jobs WHERE id=?', i); if (!j || j.status !== 'live') throw new Stop(404, 'That job no dey again.'); if (!db.run('DELETE FROM saves WHERE user_id=? AND job_id=?', c.user.id, i).changes) db.run('INSERT INTO saves VALUES(?,?)', c.user.id, i); go(c, '/jobs/' + i); },
   '/jobs/new': (c, f) => { member(c); return again(c, (e) => V.newJob(c, f, e), () => {
     const v = [need(f.title, 3, 90, 'Job title'), need(f.company, 2, 90, 'Employer'), pick(f.place, V.PLACES, 'location'), pick(f.type, V.TYPES, 'type'), need(f.pay, 2, 60, 'Pay'), need(f.about, 20, 4000, 'The description'), need(f.need, 5, 3000, 'What they need')];
@@ -181,17 +220,39 @@ const POST = {
     db.run('INSERT INTO jobs(user_id,title,company,place,type,pay,about,need,apply,created) VALUES(?,?,?,?,?,?,?,?,?,?)', c.user.id, ...v, a, now());
     return V.note(c, 'Job received', 'We will check it before it goes up. You can follow its status on your account page.', ['/account', 'Open my account']);
   }); },
+  '/market/new': (c, f) => { member(c); return again(c, (e) => V.newAd(c, f, e), () => {
+    const v = [need(f.title, 3, 80, 'The title').replace(/\n/g, ' '), pick(f.cat, Object.keys(V.ADCATS), 'category'), need(f.price, 1, 40, 'Price').replace(/\n/g, ' '), pick(f.place, V.ADPLACES, 'location'), need(f.about, 15, 3000, 'The description'), phone(f.phone)];
+    if (f.ok !== '1') throw new Stop(422, 'Please confirm that your ad follows the selling rules.');
+    if (db.get("SELECT count(*) n FROM ads WHERE user_id=? AND status IN ('live','pending') AND (expires IS NULL OR expires>?)", c.user.id, now()).n >= 20) throw new Stop(422, 'You have 20 open ads. Delete one or mark one as sold first.');
+    limit('ad:' + c.user.id, 10, DAY);
+    const pics = savePhotos(f), live = trusted(c.user.id); let n;
+    try { n = db.run('INSERT INTO ads(user_id,title,cat,price,place,about,phone,photos,status,approved,created,expires) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', c.user.id, ...v, JSON.stringify(pics), live ? 'live' : 'pending', live ? 1 : 0, now(), live ? now() + 30 * DAY : null).lastInsertRowid; } catch (e) { wipe(pics); throw e; }
+    if (live) return go(c, '/market/' + n);
+    return V.note(c, 'Ad received', 'We will check it before it goes up. You can follow it on your account page.', ['/account', 'Open my account']);
+  }); },
+  '/market/status': (c, f) => {
+    member(c); const i = id(f.id), x = db.get('SELECT * FROM ads WHERE id=? AND user_id=?', i, c.user.id); if (!x) throw new Stop(404, 'That ad no dey.');
+    if (f.do === 'sold' && x.status === 'live') db.run("UPDATE ads SET status='sold' WHERE id=?", i);
+    else if (f.do === 'renew' && x.status === 'live' && x.expires < now() + 7 * DAY) db.run('UPDATE ads SET expires=? WHERE id=?', now() + 30 * DAY, i);
+    else throw new Stop(422, 'You cannot do that to this ad now.');
+    go(c, '/account');
+  },
   '/subscribe': (c, f) => { limit('sub:' + c.ip, 100, HOUR); db.run('INSERT OR IGNORE INTO subscribers VALUES(?,?,?)', mail(f.email), token(), now()); go(c, '/?sub=1#news'); },
   '/unsubscribe': (c, f) => { db.run('DELETE FROM subscribers WHERE token=?', String(f.t || '')); return V.note(c, 'You are off the list', 'We will not email you again.', ['/', 'Go home']); },
   '/admin': (c, f) => {
     boss(c); const i = id(f.id), done = (m) => adminPage(c, m);
     if (f.kind === 'job' && f.action === 'approve') { db.run("UPDATE jobs SET status='live',expires=? WHERE id=?", now() + 30 * DAY, i); db.run("UPDATE reports SET done=1 WHERE kind='job' AND target=?", i); return done('Job is live for 30 days.'); }
     if (f.kind === 'job' && f.action === 'reject') { db.run("UPDATE jobs SET status='rejected' WHERE id=?", i); db.run("UPDATE reports SET done=1 WHERE kind='job' AND target=?", i); return done('Job rejected.'); }
+    if (f.kind === 'ad' && ['approve', 'reject', 'keep', 'remove'].includes(f.action)) {
+      const yes = f.action === 'approve' || f.action === 'keep';
+      if (yes) db.run("UPDATE ads SET status='live',approved=1,expires=max(coalesce(expires,0),?) WHERE id=? AND status!='sold'", now() + (f.action === 'approve' ? 30 : 7) * DAY, i); else { const o = db.get('SELECT user_id FROM ads WHERE id=?', i); if (o) { db.run("UPDATE ads SET status='rejected' WHERE id=?", i); db.run('UPDATE ads SET approved=0 WHERE user_id=?', o.user_id); } }
+      db.run("UPDATE reports SET done=1 WHERE kind='ad' AND target=?", i); return done(yes ? 'Ad is live.' : 'Ad rejected.');
+    }
     if (KIND[f.kind] && ['keep', 'remove'].includes(f.action)) { const keep = f.action === 'keep'; if (f.kind === 'job') db.run('UPDATE jobs SET status=? WHERE id=?', keep ? 'live' : 'rejected', i); else db.run(`UPDATE ${KIND[f.kind]} SET hidden=? WHERE id=?`, keep ? 0 : 1, i); db.run('UPDATE reports SET done=1 WHERE kind=? AND target=?', f.kind, i); return done(keep ? 'Kept.' : 'Hidden.'); }
     if (f.kind === 'story' && f.action === 'delete') { db.run('DELETE FROM stories WHERE id=?', i); return done('Story deleted.'); }
     if (f.kind === 'user') {
       const u = db.get('SELECT * FROM users WHERE id=?', i); if (!u || u.role === 'admin') throw new Stop(422, 'You cannot do that to this account.');
-      if (f.action === 'ban') { db.run('UPDATE users SET banned=1 WHERE id=?', i); db.run('DELETE FROM sessions WHERE user_id=?', i); return done(u.name + ' is suspended.'); }
+      if (f.action === 'ban') { db.run('UPDATE users SET banned=1 WHERE id=?', i); db.run('DELETE FROM sessions WHERE user_id=?', i); for (const t of ['jobs', 'ads']) db.run(`UPDATE ${t} SET status='rejected' WHERE user_id=? AND status IN ('live','pending')`, i); return done(u.name + ' is suspended. Their jobs and ads are off the site.'); }
       if (f.action === 'unban') { db.run('UPDATE users SET banned=0 WHERE id=?', i); return done(u.name + ' is restored.'); }
       if (f.action === 'reset' && u.email) { const t = token(); db.run('DELETE FROM resets WHERE user_id=?', i); db.run('INSERT INTO resets VALUES(?,?,?)', sha(t), i, now() + DAY); return done(`Send this link only to ${u.email}. It works once, for 24 hours: ${c.site}/reset?t=${t}`); }
     }
@@ -206,6 +267,8 @@ function dynamic(c) {
   if ((m = /^\/t\/(\d+)$/.exec(c.path))) return topicPage(c, id(m[1]));
   if ((m = /^\/stories\/(\d+)$/.exec(c.path))) { const s = db.get('SELECT * FROM stories WHERE id=?', id(m[1])); if (s) return V.story(c, s); }
   if ((m = /^\/jobs\/(\d+)$/.exec(c.path))) { const j = db.get('SELECT * FROM jobs WHERE id=?', id(m[1])); if (j && j.status === 'live' && j.expires < now()) j.status = 'closed'; if (j && (j.status === 'live' || (c.user && (c.user.role === 'admin' || c.user.id === j.user_id)))) return V.job(c, { j, saved: !!db.get('SELECT 1 FROM saves WHERE user_id=? AND job_id=?', uid(c), j.id) }); }
+  if ((m = /^\/market\/(\d+)$/.exec(c.path))) { const a = db.get('SELECT a.*,u.name,u.created joined FROM ads a JOIN users u ON u.id=a.user_id WHERE a.id=?', id(m[1])); if (a && a.status === 'live' && a.expires < now()) a.status = 'expired'; if (a && (a.status === 'live' || (c.user && (c.user.role === 'admin' || c.user.id === a.user_id)))) return V.ad(c, a); }
+  if ((m = /^\/photos\/([\w-]{22}\.jpg)$/.exec(c.path))) { try { const b = fs.readFileSync(path.join(PICS, m[1])); c.type = 'image/jpeg'; c.cache = 'public, max-age=86400'; return b; } catch { throw new Stop(404, 'That photo no dey.'); } }
   if ((m = /^\/unsubscribe\/([\w-]{43})$/.exec(c.path))) return V.leave(c, m[1]);
   throw new Stop(404, 'That page no dey.');
 }
@@ -215,9 +278,12 @@ const STATIC = new Map(); (function walk(d, u) { for (const f of fs.readdirSync(
 const ver = sha(Buffer.concat([...STATIC.values()].map((s) => s.body))).slice(0, 10);
 const HEAD = { 'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'", 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin', 'Permissions-Policy': 'camera=(), microphone=(), geolocation=()', ...(PROD ? { 'Strict-Transport-Security': 'max-age=31536000' } : {}) };
 
-async function readForm(req) {
+async function readForm(req, max) {
   if (!/^application\/x-www-form-urlencoded/i.test(req.headers['content-type'] || '')) throw new Stop(415, 'Wrong form type.');
-  const parts = []; let n = 0; for await (const b of req) { if ((n += b.length) > 1e5) throw new Stop(413, 'That is too long.'); parts.push(b); }
+  const parts = []; let n = 0;
+  // Too much data: read and drop the rest, so the person sees a message and not a broken page.
+  for await (const b of req) { n += b.length; if (n <= max) parts.push(b); else { parts.length = 0; if (n > 8e6) { req.destroy(); break; } } }
+  if (n > max) throw new Stop(413, 'That is too much to send at once. Use fewer or smaller photos.');
   return Object.fromEntries(new URLSearchParams(Buffer.concat(parts).toString('utf8')));
 }
 async function handle(req, res) {
@@ -237,19 +303,21 @@ async function handle(req, res) {
       let from; try { from = new URL(req.headers.origin).host; } catch { /* none */ }
       if (from !== host) throw new Stop(403, 'This form came from another site. Open HowUDey and try again.');
       if (!Object.hasOwn(POST, c.path)) throw new Stop(404, 'That page no dey.');
-      c.form = await readForm(req); out = await POST[c.path](c, c.form);
+      c.form = await readForm(req, c.path === '/market/new' && c.user ? 27e5 : 1e5); out = await POST[c.path](c, c.form);
     } else throw new Stop(405, 'Not allowed.');
   } catch (e) {
     if (!(e instanceof Stop)) { console.error(new Date().toISOString(), req.method, c.path, e); e = new Stop(500, 'Something spoil for our side. Try again soon.'); }
     if (e.code === 401) c.redirect = '/login?next=' + encodeURIComponent(e.next);
     else { c.status = e.code; c.type = 'text/html; charset=utf-8'; c.file = null; out = V.note(c, e.code === 404 ? 'We no see am' : 'Wahala small', e.message, ['/', 'Go home']); }
   }
-  const h = { ...HEAD, 'Cache-Control': 'no-store', 'Content-Type': c.type }; if (c.set.length) h['Set-Cookie'] = c.set; if (c.file) h['Content-Disposition'] = `attachment; filename="${c.file}"`;
+  const h = { ...HEAD, 'Cache-Control': (c.status === 200 && c.cache) || 'no-store', 'Content-Type': c.type }; if (c.set.length) h['Set-Cookie'] = c.set; if (c.file) h['Content-Disposition'] = `attachment; filename="${c.file}"`;
   if (c.redirect) { h.Location = c.redirect; c.status = 303; out = ''; }
   const b = Buffer.isBuffer(out) ? out : Buffer.from(String(out ?? '')); h['Content-Length'] = b.length; res.writeHead(c.status, h); res.end(req.method === 'HEAD' ? undefined : b);
 }
 
 function tidy() {
+  // Ads that ended two months ago are removed with their photos.
+  for (const a of db.all("SELECT id FROM ads WHERE (status IN ('live','sold') AND expires<?) OR (status='rejected' AND created<?)", now() - 60 * DAY, now() - 120 * DAY)) drop('ad', a.id);
   const t = now(); db.run('DELETE FROM sessions WHERE expires<?', t); db.run('DELETE FROM resets WHERE expires<?', t);
   db.run("UPDATE moods SET visitor='x'||lower(hex(randomblob(16))) WHERE day<? AND visitor NOT LIKE 'x%'", lagosDay());
   for (const [k, h] of hits) if (h.until < t) hits.delete(k);
