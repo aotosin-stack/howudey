@@ -1,0 +1,41 @@
+'use strict';
+// Database: one SQLite file in DATA_DIR. Tables are created on first start.
+const { DatabaseSync } = require('node:sqlite');
+const fs = require('node:fs'), path = require('node:path');
+
+module.exports = function open(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  const raw = new DatabaseSync(path.join(dir, 'howudey.db'));
+  raw.exec(`
+PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=4000;
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, email TEXT UNIQUE COLLATE NOCASE, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  pass TEXT, role TEXT NOT NULL DEFAULT 'member', banned INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS resets(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS topics(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), cat TEXT NOT NULL, title TEXT NOT NULL,
+  body TEXT NOT NULL, poll TEXT, hidden INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS topics_cat ON topics(cat, created);
+CREATE TABLE IF NOT EXISTS comments(id INTEGER PRIMARY KEY, topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id), body TEXT NOT NULL, hidden INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS comments_topic ON comments(topic_id);
+CREATE TABLE IF NOT EXISTS votes(kind TEXT NOT NULL, target INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY(kind, target, user_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS pollvotes(topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE, user_id INTEGER NOT NULL, opt INTEGER NOT NULL, PRIMARY KEY(topic_id, user_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS reports(kind TEXT NOT NULL, target INTEGER NOT NULL, user_id INTEGER NOT NULL, created INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(kind, target, user_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), title TEXT NOT NULL, company TEXT NOT NULL, place TEXT NOT NULL,
+  type TEXT NOT NULL, pay TEXT NOT NULL, about TEXT NOT NULL, need TEXT NOT NULL, apply TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created INTEGER NOT NULL, expires INTEGER);
+CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, expires);
+CREATE TABLE IF NOT EXISTS saves(user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, PRIMARY KEY(user_id, job_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS moods(day TEXT NOT NULL, visitor TEXT NOT NULL, mood INTEGER NOT NULL, PRIMARY KEY(day, visitor)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS stories(id INTEGER PRIMARY KEY, title TEXT NOT NULL, cat TEXT NOT NULL, img TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS subscribers(email TEXT PRIMARY KEY COLLATE NOCASE, token TEXT NOT NULL UNIQUE, created INTEGER NOT NULL);
+`);
+  const cache = new Map();
+  const prep = (sql) => { let s = cache.get(sql); if (!s) cache.set(sql, (s = raw.prepare(sql))); return s; };
+  return {
+    raw,
+    get: (sql, ...a) => prep(sql).get(...a),
+    all: (sql, ...a) => prep(sql).all(...a),
+    run: (sql, ...a) => prep(sql).run(...a),
+    tx(fn) { raw.exec('BEGIN IMMEDIATE'); try { const r = fn(); raw.exec('COMMIT'); return r; } catch (e) { raw.exec('ROLLBACK'); throw e; } }
+  };
+};
