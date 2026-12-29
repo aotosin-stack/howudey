@@ -144,7 +144,7 @@ const BOT = /bot|crawl|spider|slurp|preview|facebookexternalhit|whatsapp|telegra
 const FROM = [[/whatsapp/, 'WhatsApp'], [/facebook|fb\.|messenger/, 'Facebook'], [/instagram/, 'Instagram'], [/^t\.co$|twitter|(^|\.)x\.com$/, 'X'], [/telegram|^t\.me$/, 'Telegram'], [/linkedin|lnkd/, 'LinkedIn'], [/tiktok/, 'TikTok'], [/^mail\.|outlook/, 'Email'], [/google|bing|duckduckgo|yahoo|yandex|ecosia/, 'Search engines']];
 function today() { const d = lagosDay(); if (salt?.day !== d) { flush(); db.run('INSERT OR IGNORE INTO visit_days(day,salt) VALUES(?,?)', d, token()); salt = { day: d, key: db.get('SELECT salt FROM visit_days WHERE day=?', d).salt }; } return salt; }
 function countVisit(c, req, host) {
-  if (req.method !== 'GET' || c.status !== 200 || c.redirect || !c.type.startsWith('text/html') || c.user?.role === 'admin' || /^\/(admin|confirm|reset|forgot|unsubscribe|quiet|subscribed|account)/.test(c.path)) return;
+  if (req.method !== 'GET' || c.status !== 200 || c.redirect || !c.type.startsWith('text/html') || c.user?.role === 'admin' || /^\/(admin|confirm|reset|forgot|unsubscribe|quiet|subscribed|account|auth)/.test(c.path)) return;
   const ua = String(req.headers['user-agent'] || ''); if (BOT.test(ua) || /prefetch|prerender/i.test(String(req.headers['sec-purpose'] || req.headers.purpose || ''))) return;
   const add = (k) => seen.names.set(k, (seen.names.get(k) || 0) + 1), k = today().key; let from = ''; try { from = new URL(req.headers.referer).host.toLowerCase(); } catch { /* none */ }
   seen.views++; seen.people.add(sha(k + c.ip + ua).slice(0, 20)); add('page ' + c.path);
@@ -160,6 +160,50 @@ function visitorsPage(c) {
   const top = (kind) => db.all('SELECT name,sum(n) n FROM visit_pages WHERE kind=? AND day>=? GROUP BY name ORDER BY n DESC LIMIT 12', kind, days[6].day);
   const title = (p) => { const m = /^\/(stories|t|jobs|market)\/(\d+)$/.exec(p); return m ? db.get(`SELECT title FROM ${{ stories: 'stories', t: 'topics', jobs: 'jobs', market: 'ads' }[m[1]]} WHERE id=?`, Number(m[2]))?.title || p : { '/': 'Home page', '/stories': 'Wetin Dey Trend', '/community': 'Community', '/jobs': 'Jobs Dey', '/market': 'Buy & Sell', '/join': 'Join free', '/login': 'Sign in' }[p] || p; };
   return V.visitors(c, { days, pages: top('page').map((x) => ({ ...x, title: title(x.name) })), from: top('from') });
+}
+// Sign in with Google. On only when both keys are set. No Google code runs on the site: the browser goes to Google and comes back.
+const GOOGLE = E.GOOGLE_CLIENT_ID && E.GOOGLE_CLIENT_SECRET ? { id: E.GOOGLE_CLIENT_ID.trim(), secret: E.GOOGLE_CLIENT_SECRET.trim(), auth: E.GOOGLE_AUTH_URL || 'https://accounts.google.com/o/oauth2/v2/auth', token: E.GOOGLE_TOKEN_URL || 'https://oauth2.googleapis.com/token' } : null;
+const googleBack = () => siteUrl() + '/auth/google/callback';
+const oops = (c, text) => { c.status = 400; return V.note(c, 'Google sign-in did not work', text, ['/login', 'Back to sign in']); };
+function googleStart(c) {
+  if (!GOOGLE) throw new Stop(404, 'That page no dey.'); const back = local(c.url.searchParams.get('next'));
+  if (c.site !== siteUrl()) return go(c, siteUrl() + '/auth/google?next=' + encodeURIComponent(back)); // Google only knows the main address
+  limit('google:' + c.ip, 200, HOUR); const state = token(), verifier = token(), nonce = token(); cookie(c, 'hud_g', [state, verifier, nonce, Buffer.from(back).toString('base64url')].join('.'), 600);
+  go(c, GOOGLE.auth + '?' + new URLSearchParams({ client_id: GOOGLE.id, redirect_uri: googleBack(), response_type: 'code', scope: 'openid email profile', state, nonce, code_challenge: crypto.createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256', prompt: 'select_account' }));
+}
+async function googleReturn(c) {
+  if (!GOOGLE) throw new Stop(404, 'That page no dey.'); limit('google:' + c.ip, 200, HOUR);
+  const q = c.url.searchParams, [state, verifier, nonce, b] = String(c.cookies.hud_g || '').split('.'), back = local(Buffer.from(b || '', 'base64url').toString()); cookie(c, 'hud_g', '', 0);
+  if (!state || q.get('state') !== state) return oops(c, 'It took too long, or it was started in another window. Please try again.');
+  if (q.get('error')) return go(c, '/login?next=' + encodeURIComponent(back));
+  let p;
+  try {
+    const r = await fetch(GOOGLE.token, { method: 'POST', signal: AbortSignal.timeout(12e3), body: new URLSearchParams({ code: String(q.get('code') || ''), client_id: GOOGLE.id, client_secret: GOOGLE.secret, redirect_uri: googleBack(), grant_type: 'authorization_code', code_verifier: verifier }) }), j = await r.json();
+    if (!r.ok) throw new Error('Google said: ' + String(j.error || r.status).slice(0, 80));
+    // The answer comes straight from Google over a secure connection. These checks make sure that it is for this site and this visit.
+    p = JSON.parse(Buffer.from(j.id_token.split('.')[1], 'base64url').toString());
+    if (!['https://accounts.google.com', 'accounts.google.com'].includes(p.iss) || p.aud !== GOOGLE.id || !(p.exp * 1000 > now() - 60e3) || p.nonce !== nonce || !/^[\w-]{1,255}$/.test(p.sub || '')) throw new Error('The answer from Google did not fit this visit.');
+  } catch (e) { console.error('Google sign-in:', e.message); return oops(c, 'We could not reach Google. Please try again, or use your email and password.'); }
+  const enter = (u) => { if (u.banned) return oops(c, 'This account is suspended.'); if (u.role === 'admin') return oops(c, 'This account signs in with its password.'); signIn(c, u.id); go(c, back); };
+  const known = db.get('SELECT * FROM users WHERE google=?', p.sub); if (known) return enter(known);
+  let email; try { email = mail(p.email); } catch { return oops(c, 'Google did not give us an email address. Please join with your email and a password.'); }
+  // Google vouches for Gmail and company accounts. For other addresses the person proves it with a password or a confirmation email.
+  const sure = p.email_verified === true && (email.endsWith('@gmail.com') || !!p.hd), u = db.get('SELECT * FROM users WHERE email=?', email);
+  if (email === adminMail || u?.role === 'admin') return oops(c, 'This account signs in with its password.');
+  if (u) {
+    if (!sure) return oops(c, 'That email already has an account here. Please sign in with its password.');
+    if (u.banned) return enter(u);
+    // Somebody else may have joined with this address without confirming it. Their password and sign-ins stop working.
+    db.tx(() => { if (!u.verified) { db.run('UPDATE users SET pass=NULL,verified=1 WHERE id=?', u.id); for (const t of ['sessions', 'resets', 'confirms']) db.run(`DELETE FROM ${t} WHERE user_id=?`, u.id); } db.run('UPDATE users SET google=? WHERE id=?', p.sub, u.id); });
+    return enter(u);
+  }
+  const t = token(); db.run('INSERT INTO gjoin VALUES(?,?,?,?,?,?,?)', sha(t), p.sub, email, str(p.given_name || p.name, 24), sure ? 1 : 0, back, now() + HOUR); cookie(c, 'hud_j', t, 3600); go(c, '/join/google');
+}
+const gRow = (c) => db.get('SELECT * FROM gjoin WHERE token=? AND expires>?', sha(String(c.cookies.hud_j || '')), now());
+function checkName(name) {
+  if (!/^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._'-]*$/u.test(name)) throw new Stop(422, 'Use only letters, numbers, spaces, dots and dashes in your name.');
+  if (/\p{L}/u.test(name.replace(/\p{Script=Latin}/gu, '')) || /\p{M}{3}/u.test(name)) throw new Stop(422, 'Please write your name with ordinary letters, such as A to Z, ọ, ẹ or ṣ.');
+  if (reserved(name)) throw new Stop(422, 'That name is reserved. Choose another.');
 }
 const letterPage = (c, x = {}) => V.letter(c, { v: {}, ...x, on: !!MAIL, people: db.get('SELECT count(*) n FROM subscribers WHERE confirmed=1').n, waiting: db.get('SELECT count(*) n FROM subscribers WHERE confirmed=0').n, letters: db.all('SELECT * FROM letters ORDER BY id DESC LIMIT 20') });
 function moodData(c) {
@@ -221,7 +265,7 @@ function erase(who, posts) {
   const u = who.id;
   if (posts) for (const k of ['topic', 'comment', 'reply']) for (const x of db.all(`SELECT id FROM ${KIND[k]} WHERE user_id=?`, who.id)) drop(k, x.id);
   for (const a of db.all('SELECT id FROM ads WHERE user_id=?', u)) drop('ad', a.id);
-  db.tx(() => { for (const j of db.all('SELECT id FROM jobs WHERE user_id=?', u)) db.run("DELETE FROM reports WHERE kind='job' AND target=?", j.id); for (const t of ['jobs', 'saves', 'votes', 'pollvotes', 'reports', 'sessions', 'resets', 'confirms', 'notices', 'messages']) db.run(`DELETE FROM ${t} WHERE user_id=?`, u); db.run('DELETE FROM subscribers WHERE email=?', who.email); db.run('DELETE FROM letter_to WHERE email=?', who.email); db.run("UPDATE users SET email=NULL,pass=NULL,nkey=NULL,name='Former member '||id WHERE id=?", u); });
+  db.tx(() => { for (const j of db.all('SELECT id FROM jobs WHERE user_id=?', u)) db.run("DELETE FROM reports WHERE kind='job' AND target=?", j.id); for (const t of ['jobs', 'saves', 'votes', 'pollvotes', 'reports', 'sessions', 'resets', 'confirms', 'notices', 'messages']) db.run(`DELETE FROM ${t} WHERE user_id=?`, u); db.run('DELETE FROM subscribers WHERE email=?', who.email); db.run('DELETE FROM letter_to WHERE email=?', who.email); db.run("UPDATE users SET email=NULL,pass=NULL,nkey=NULL,google=NULL,name='Former member '||id WHERE id=?", u); });
 }
 function topicPage(c, i, error, draft) {
   const t = db.get(`SELECT ${F} FROM topics t JOIN users u ON u.id=t.user_id WHERE t.id=?`, uid(c), i);
@@ -252,6 +296,8 @@ const GET = {
   '/stories': (c) => V.stories(c, db.all(STORIES + 60)),
   '/search': (c) => { const q = str(c.url.searchParams.get('q'), 80); return V.search(c, { q, topics: q ? topics(c, { q }).slice(0, 20) : [], jobs: q ? jobList({ q }).slice(0, 20) : [], ads: q ? adList({ q, n: 8 }).slice(0, 8) : [] }); },
   '/join': (c) => c.user ? go(c, '/account') : V.auth(c, 'join', { next: local(c.url.searchParams.get('next')) }),
+  '/auth/google': googleStart, '/auth/google/callback': googleReturn,
+  '/join/google': (c) => { if (c.user) return go(c, '/'); const r = gRow(c); return r ? V.googleJoin(c, { name: r.name }, r.email) : go(c, '/join'); },
   '/login': (c) => c.user ? go(c, '/account') : V.auth(c, 'login', { next: local(c.url.searchParams.get('next')) }),
   '/account': (c) => { member(c); return me(c); },
   '/forgot': (c) => V.forgot(c),
@@ -272,7 +318,7 @@ const GET = {
   '/admin': (c) => { boss(c); return adminPage(c); },
   '/admin/visitors': (c) => { boss(c); return visitorsPage(c); },
   '/admin/letter': (c) => { boss(c); return letterPage(c, { v: { stories: '1' } }); },
-  '/robots.txt': (c) => { c.type = 'text/plain; charset=utf-8'; return `User-agent: *\nDisallow: /admin\nDisallow: /account\nDisallow: /search\nDisallow: /reset\nDisallow: /confirm\nSitemap: ${c.site}/sitemap.xml\n`; },
+  '/robots.txt': (c) => { c.type = 'text/plain; charset=utf-8'; return `User-agent: *\nDisallow: /admin\nDisallow: /account\nDisallow: /search\nDisallow: /reset\nDisallow: /confirm\nDisallow: /auth\nSitemap: ${c.site}/sitemap.xml\n`; },
   '/sitemap.xml': (c) => { c.type = 'application/xml'; const u = ['/', '/community', '/jobs', '/market', '/stories', '/contact', '/rules', ...db.all('SELECT id FROM topics WHERE hidden=0 ORDER BY id DESC LIMIT 5000').map((t) => '/t/' + t.id), ...db.all("SELECT id FROM jobs WHERE status='live' AND expires>? LIMIT 5000", now()).map((t) => '/jobs/' + t.id), ...db.all("SELECT id FROM ads WHERE status='live' AND expires>? LIMIT 5000", now()).map((t) => '/market/' + t.id), ...db.all('SELECT id FROM stories LIMIT 5000').map((t) => '/stories/' + t.id)]; return `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${u.map((x) => `<url><loc>${c.site}${x}</loc></url>`).join('')}</urlset>`; },
   '/health': (c) => { db.get('SELECT 1'); c.type = 'text/plain'; return 'ok'; }
 };
@@ -296,9 +342,7 @@ const POST = {
   },
   '/join': (c, f) => again(c, (e) => V.auth(c, 'join', { ...f, next: local(f.next) }, e), async () => {
     const name = need(f.name, 2, 24, 'Name'), email = mail(f.email), pw = String(f.password || '');
-    if (!/^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._'-]*$/u.test(name)) throw new Stop(422, 'Use only letters, numbers, spaces, dots and dashes in your name.');
-    if (/\p{L}/u.test(name.replace(/\p{Script=Latin}/gu, '')) || /\p{M}{3}/u.test(name)) throw new Stop(422, 'Please write your name with ordinary letters, such as A to Z, ọ, ẹ or ṣ.');
-    if (reserved(name)) throw new Stop(422, 'That name is reserved. Choose another.');
+    checkName(name);
     strong(pw, email);
     if (f.ok !== '1') throw new Stop(422, 'Please confirm your age and accept the terms.');
     noLinks(c, name); limit('join:' + c.ip, 60, HOUR);
@@ -311,6 +355,17 @@ const POST = {
     try { sendWelcome(c, u, local(f.next)); } catch (e) { if (!(e instanceof Stop)) throw e; /* too many emails today: the person can ask again later */ }
     go(c, MAIL ? '/confirm?next=' + encodeURIComponent(local(f.next)) : local(f.next));
   }),
+  '/join/google': (c, f) => { const r = gRow(c); if (!r) return go(c, '/join'); return again(c, (e) => V.googleJoin(c, f, r.email, e), () => {
+    const name = need(f.name, 2, 24, 'Name'); checkName(name); if (f.ok !== '1') throw new Stop(422, 'Please confirm your age and accept the terms.');
+    noLinks(c, name); limit('join:' + c.ip, 60, HOUR);
+    if (db.get('SELECT 1 FROM users WHERE email=? OR google=?', r.email, r.google)) throw new Stop(422, 'That email already has an account. Sign in instead.');
+    if (db.get('SELECT 1 FROM users WHERE name=?', name)) throw new Stop(422, 'Somebody has that name already. Choose another.');
+    const ok = r.sure || !MAIL ? 1 : 0, u = { id: db.run('INSERT INTO users(email,name,pass,created,verified,google) VALUES(?,?,NULL,?,?,?)', r.email, name, now(), ok, r.google).lastInsertRowid, email: r.email, name };
+    db.run('DELETE FROM gjoin WHERE google=?', r.google); cookie(c, 'hud_j', '', 0); signIn(c, u.id);
+    if (f.news === '1') { db.run('INSERT OR IGNORE INTO subscribers(email,token,created) VALUES(?,?,?)', r.email, token(), now()); if (ok) db.run('UPDATE subscribers SET confirmed=1 WHERE email=?', r.email); }
+    try { if (ok && MAIL) { limit('welcome', 500, DAY); later({ to: u.email, ...V.welcome(c.site, name, '') }); } else sendWelcome(c, u, r.back); } catch (e) { if (!(e instanceof Stop)) throw e; }
+    go(c, ok ? r.back : '/confirm?next=' + encodeURIComponent(r.back));
+  }); },
   '/login': (c, f) => again(c, (e) => V.auth(c, 'login', { email: f.email, next: local(f.next) }, e), async () => {
     const email = mail(f.email); limit('login:' + c.ip, 200, HOUR / 4); limit(`login:${email}:${c.ip}`, 10, HOUR / 4); limit('login:' + email, 100, HOUR / 4); // a stranger's wrong tries must not lock the real owner out
     const u = db.get('SELECT * FROM users WHERE email=?', email), ok = await check(String(f.password || '').slice(0, 200), u?.pass);
@@ -358,7 +413,7 @@ const POST = {
   '/account/delete': async (c, f) => {
     member(c); limit('pw:' + c.user.id, 10, HOUR);
     if (c.user.role === 'admin') { c.status = 422; return me(c, { error: 'The admin account cannot be deleted here.' }); }
-    if (!await check(String(f.password || ''), c.user.pass)) { c.status = 422; return me(c, { error: 'Password is not correct.' }); }
+    if (c.user.pass ? !await check(String(f.password || ''), c.user.pass) : String(f.password || '').trim().toUpperCase() !== 'DELETE') { c.status = 422; return me(c, { error: c.user.pass ? 'Password is not correct.' : 'Type DELETE to remove your account.' }); }
     erase(c.user);
     cookie(c, 'hud_s', '', 0); c.user = null; return V.note(c, 'Account deleted', 'Go well. You can come back any time.', ['/', 'Go home']);
   },
@@ -519,7 +574,7 @@ async function readForm(req, max) {
   return Object.fromEntries(new URLSearchParams(Buffer.concat(parts).toString('utf8')));
 }
 async function handle(req, res) {
-  const c = { method: req.method === 'HEAD' ? 'GET' : req.method, set: [], status: 200, type: 'text/html; charset=utf-8', v: ver, mail: !!MAIL, contact: MAIL ? MAIL.user : str(E.CONTACT_EMAIL, 200), user: null, cookies: {} };
+  const c = { method: req.method === 'HEAD' ? 'GET' : req.method, set: [], status: 200, type: 'text/html; charset=utf-8', v: ver, mail: !!MAIL, google: !!GOOGLE && !/FBAN|FBAV|Instagram|; wv\)/.test(req.headers['user-agent'] || ''), contact: MAIL ? MAIL.user : str(E.CONTACT_EMAIL, 200), user: null, cookies: {} };
   let out;
   try {
     const host = req.headers.host || 'localhost';
@@ -562,7 +617,7 @@ function tidy() {
   for (const x of db.all('SELECT DISTINCT day FROM visit_people WHERE day<?', d)) { db.run('UPDATE visit_days SET visitors=(SELECT count(*) FROM visit_people WHERE day=?) WHERE day=?', x.day, x.day); db.run('DELETE FROM visit_people WHERE day=?', x.day); }
   db.run('UPDATE visit_days SET salt=NULL WHERE day<?', d); db.run('DELETE FROM visit_pages WHERE day<?', lagosDay(now() - 90 * DAY)); db.run('DELETE FROM visit_days WHERE day<?', lagosDay(now() - 730 * DAY));
   db.run('DELETE FROM notices WHERE at<?', now() - 2 * DAY); db.run('DELETE FROM subscribers WHERE confirmed=0 AND created<?', now() - 30 * DAY);
-  const t = now(); db.run('DELETE FROM sessions WHERE expires<?', t); db.run('DELETE FROM resets WHERE expires<?', t); db.run('DELETE FROM confirms WHERE expires<?', t);
+  const t = now(); db.run('DELETE FROM sessions WHERE expires<?', t); db.run('DELETE FROM resets WHERE expires<?', t); db.run('DELETE FROM gjoin WHERE expires<?', t); db.run('DELETE FROM confirms WHERE expires<?', t);
   // Accounts that were never confirmed are removed after 30 days. They could not post, so nothing else goes.
   if (MAIL) for (const u of db.all("SELECT * FROM users WHERE verified=0 AND email IS NOT NULL AND role!='admin' AND created<? LIMIT 200", t - 30 * DAY)) erase(u);
   db.run("UPDATE moods SET visitor='x'||lower(hex(randomblob(16))) WHERE day<? AND visitor NOT LIKE 'x%'", lagosDay());
