@@ -115,6 +115,8 @@ function tellPeople(c, kind, target, title, url, body, author) {
 }
 // The newsletter goes out slowly, one person at a time, and carries on after a restart.
 const GAP = Number(E.MAIL_GAP) || 6000; let pumping = null, inflight = null, stopping = false;
+// From New Year in Nigeria, the old onrender.com address sends visitors on to the main one. Until then it stays open for people whose internet provider has not noticed the new address.
+const MOVE = Number(E.MOVE_AT) || Date.UTC(2026, 11, 31, 23);
 const siteUrl = () => (E.SITE_URL || (OWN ? OWN.origin : 'http://localhost:' + (E.PORT || 3000))).replace(/\/+$/, '');
 const newest = () => db.all('SELECT * FROM stories ORDER BY id DESC LIMIT 3');
 function letterMail(l, tok) { const leave = `${siteUrl()}/unsubscribe/${tok}`; return { ...V.letterMail(siteUrl(), l, l.stories ? newest() : [], leave), leave }; }
@@ -588,7 +590,8 @@ async function handle(req, res) {
     if (c.cookies.hud_s) c.user = db.get('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>? AND u.banned=0', sha(c.cookies.hud_s), now()) || null;
     if (c.user?.role === 'admin') c.unread = unread();
     c.unconfirmed = !!MAIL && !!c.user && !c.user.verified && c.user.role !== 'admin';
-    if (c.method === 'GET') out = await (Object.hasOwn(GET, c.path) ? GET[c.path](c) : dynamic(c));
+    if (c.method === 'GET' && c.path !== '/health' && c.site !== c.home && OWN?.host === host && now() >= MOVE) c.redirect = c.home + c.path + c.url.search;
+    else if (c.method === 'GET') out = await (Object.hasOwn(GET, c.path) ? GET[c.path](c) : dynamic(c));
     else if (c.method === 'POST') {
       // The "Unsubscribe" button that mail programs show sends this without a website. The secret code in the address is the proof.
       const quick = /^\/(unsubscribe|quiet)\/([\w-]{43})$/.exec(c.path);
