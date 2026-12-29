@@ -1,6 +1,6 @@
 'use strict';
 // HowUDey web server. No outside packages: only Node.js 22 or newer.
-const http = require('node:http'), fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto'), { promisify } = require('node:util');
+const http = require('node:http'), tls = require('node:tls'), fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto'), { promisify } = require('node:util');
 const V = require('./lib/views'), openDb = require('./lib/db');
 const E = process.env, PROD = E.NODE_ENV === 'production', HOPS = E.TRUST_PROXY === undefined ? (PROD ? 1 : 0) : Number(E.TRUST_PROXY);
 // On hosts behind Cloudflare, such as Render, this header holds the real visitor address. Leave it unset anywhere else.
@@ -16,6 +16,7 @@ async function hash(p) { const s = crypto.randomBytes(16); return s.toString('he
 const DUMMY = '00'.repeat(16) + ':' + '00'.repeat(64);
 async function check(p, h) { const [s, k] = (h || DUMMY).split(':'); const a = await scrypt(p, Buffer.from(s, 'hex'), 64, { N: 32768, r: 8, p: 1, maxmem: 64 << 20 }); return crypto.timingSafeEqual(a, Buffer.from(k, 'hex')) && !!h; }
 
+const str = (v, max) => String(v ?? '').replace(/\r\n?/g, '\n').replace(/[\u0000-\u0009\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, ' ').trim().slice(0, max);
 class Stop extends Error { constructor(code, msg) { super(msg); this.code = code; } }
 const hits = new Map();
 // Many Nigerian mobile users share one IP address, so per-IP limits are deliberately loose.
@@ -71,6 +72,27 @@ function adList({ q = '', cat = '', place = '', n = 20, p = 1 }) {
   if (q) { const x = q.toLowerCase(); w += ' AND ' + has(['title', 'about']); a.push(x, x); }
   return db.all(`SELECT * FROM ads WHERE ${w} ORDER BY created DESC,id DESC LIMIT ? OFFSET ?`, ...a, n + 1, (p - 1) * n);
 }
+// Email through the Howudey mailbox. It is on only when MAIL_PASSWORD is set.
+const MAIL = E.MAIL_PASSWORD ? { user: str(E.MAIL_USER, 200) || 'hello@' + new URL(E.SITE_URL || 'https://howudey.com').hostname, pass: E.MAIL_PASSWORD, host: E.MAIL_HOST || 'smtp.forpsi.com', port: Number(E.MAIL_PORT) || 465 } : null;
+const b64 = (t) => Buffer.from(t).toString('base64');
+function sendMail({ to, copy, subject, text, replyTo }) {
+  return new Promise((ok, no) => {
+    const word = (t) => [...t.match(/[^]{1,12}/gu)].map((x) => `=?UTF-8?B?${b64(x)}?=`).join('\r\n ');
+    const head = [`From: HowUDey <${MAIL.user}>`, `To: <${to}>`, replyTo && `Reply-To: <${replyTo}>`, `Subject: ${word(subject)}`, `Date: ${new Date().toUTCString().replace('GMT', '+0000')}`, `Message-ID: <${token()}@${MAIL.user.split('@')[1]}>`, 'MIME-Version: 1.0', 'Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: base64'].filter(Boolean).join('\r\n');
+    const steps = [[220, 'EHLO ' + MAIL.user.split('@')[1]], [250, 'AUTH PLAIN ' + b64(`\0${MAIL.user}\0${MAIL.pass}`)], [235, `MAIL FROM:<${MAIL.user}>`], [250, `RCPT TO:<${to}>`], ...(copy ? [[250, `RCPT TO:<${copy}>`]] : []), [250, 'DATA'], [354, head + '\r\n\r\n' + b64(text.replace(/\n/g, '\r\n')).replace(/.{76}/g, '$&\r\n') + '\r\n.'], [250, 'QUIT']];
+    let i = 0, buf = '', over = false; const s = tls.connect({ host: MAIL.host, port: MAIL.port, servername: MAIL.host });
+    const end = (e) => { if (over) return; over = true; clearTimeout(timer); if (e) { s.destroy(); no(e); } else { s.end(); ok(); } };
+    const timer = setTimeout(() => end(new Error('The mail server did not answer in time.')), 20e3);
+    s.setEncoding('utf8'); s.on('error', (e) => end(new Error('Could not reach the mail server (' + (e.code || e.message) + ').'))); s.on('close', () => end(new Error('The mail server closed the connection.')));
+    s.on('data', (d) => {
+      buf += d; const m = /^(\d{3}) .*\r?\n/m.exec(buf); if (!m || over) return;
+      const said = buf.slice(0, 300).trim(); buf = '';
+      if (Number(m[1]) !== steps[i][0]) return end(new Error(m[1] === '535' ? 'The mailbox password is not correct. Check MAIL_PASSWORD in Render.' : 'The mail server said: ' + said));
+      s.write(steps[i][1] + '\r\n'); if (++i === steps.length) end();
+    });
+  });
+}
+const sending = new Set();
 function moodData(c) {
   const day = lagosDay(), counts = V.MOODS.map(() => 0);
   for (const r of db.all('SELECT mood,count(*) n FROM moods WHERE day=? GROUP BY mood', day)) counts[r.mood] = r.n;
@@ -78,7 +100,6 @@ function moodData(c) {
   return { counts, total: counts.reduce((a, b) => a + b, 0), mine: me ? me.mood : null };
 }
 
-const str = (v, max) => String(v ?? '').replace(/\r\n?/g, '\n').replace(/[\u0000-\u0009\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, ' ').trim().slice(0, max);
 const need = (v, min, max, what) => { const s = str(v, max + 1); if (s.length < min) throw new Stop(422, `${what} is too short.`); if (s.length > max) throw new Stop(422, `${what} is too long.`); return s; };
 // Web links: only the admin may add them. Email addresses are not links, so they are skipped.
 const ENDS = 'com|net|org|ng|co|io|info|biz|ly|gl|gg|xyz|online|shop|store|site|website|app|dev|link|links|club|top|live|tv|uk|ca|eu|ru|cn|cc|gd|vip|pro|bio|page|blog|tech|space|fun|click|icu|africa|edu|gov|mobi|ai|news|today|world|cloud|agency|ws|tk|ml|cf|ga|gq|pw|gh|za|ke';
@@ -150,10 +171,10 @@ const GET = {
   '/health': (c) => { db.get('SELECT 1'); c.type = 'text/plain'; return 'ok'; }
 };
 const unread = () => db.get('SELECT count(*) n FROM messages WHERE done=0').n;
-function adminPage(c, msg) {
+function adminPage(c, msg, x = {}) {
   const n = (s, ...a) => db.get('SELECT count(*) n FROM ' + s, ...a).n, m = str(c.url.searchParams.get('m'), 100);
   const reports = db.all('SELECT kind,target,count(*) n FROM reports WHERE done=0 GROUP BY kind,target ORDER BY n DESC LIMIT 100').map((r) => { const x = db.get(`SELECT x.*,u.name uname,u.id uid FROM ${KIND[r.kind]} x JOIN users u ON u.id=x.user_id WHERE x.id=?`, r.target); return x && { ...r, uid: x.uid, name: x.uname, hidden: listed(r.kind) ? x.status !== 'live' : x.hidden, text: (x.title || x.body).slice(0, 300), link: r.kind === 'reply' ? `/stories/${x.story_id}#c${x.id}` : r.kind === 'comment' ? `/t/${x.topic_id}#c${x.id}` : r.kind === 'job' ? '/jobs/' + x.id : r.kind === 'ad' ? '/market/' + x.id : '/t/' + x.id }; }).filter(Boolean);
-  return V.admin(c, { msg, m, messages: db.all('SELECT * FROM messages WHERE done=0 ORDER BY id DESC LIMIT 100'), members: m ? db.all(`SELECT * FROM users WHERE email IS NOT NULL AND ${has(['name', 'email'])} LIMIT 20`, m.toLowerCase(), m.toLowerCase()) : [], reports,
+  return V.admin(c, { msg, m, ...x, mail: MAIL?.user, old: db.all('SELECT * FROM messages WHERE done=1 ORDER BY id DESC LIMIT 20'), messages: db.all('SELECT * FROM messages WHERE done=0 ORDER BY id DESC LIMIT 100'), members: m ? db.all(`SELECT * FROM users WHERE email IS NOT NULL AND ${has(['name', 'email'])} LIMIT 20`, m.toLowerCase(), m.toLowerCase()) : [], reports,
     n: { users: n('users WHERE email IS NOT NULL'), topics: n('topics'), comments: n('comments') + n('story_comments'), jobs: n("jobs WHERE status='live' AND expires>?", now()), moods: n('moods WHERE day=?', lagosDay()), subs: n('subscribers') },
     pending: db.all("SELECT j.*,u.name,u.email FROM jobs j JOIN users u ON u.id=j.user_id WHERE status='pending' ORDER BY j.id LIMIT 100"), pendingAds: db.all("SELECT a.*,u.name,u.email FROM ads a JOIN users u ON u.id=a.user_id WHERE status='pending' ORDER BY a.id LIMIT 100"), stories: db.all('SELECT id,title FROM stories ORDER BY id DESC LIMIT 30') });
 }
@@ -262,11 +283,13 @@ const POST = {
     const thanks = () => V.note(c, 'Message sent', 'Thank you. We will reply to your email address.', ['/', 'Go home']);
     if (f.site) return thanks(); // only robots fill in the hidden box
     noLinks(c, name, body); limit('contact:' + c.ip, 30, HOUR); limit('contact:' + email, 5, HOUR); limit('contact', 1000, DAY);
-    db.run('INSERT INTO messages(user_id,name,email,topic,body,created) VALUES(?,?,?,?,?,?)', c.user ? c.user.id : null, name, email, topic, body, now()); return thanks();
+    db.run('INSERT INTO messages(user_id,name,email,topic,body,created) VALUES(?,?,?,?,?,?)', c.user ? c.user.id : null, name, email, topic, body, now());
+    if (MAIL) sendMail({ to: MAIL.user, replyTo: email, subject: 'New message on HowUDey', text: `From: ${name} (${email})\nAbout: ${V.CONTACT[topic]}\n\n${body}\n\nReply to this email, or open ${c.site}/admin#messages` }).catch((e) => console.error('Contact notice was not emailed:', e.message));
+    return thanks();
   }),
   '/subscribe': (c, f) => { limit('sub:' + c.ip, 100, HOUR); db.run('INSERT OR IGNORE INTO subscribers VALUES(?,?,?)', mail(f.email), token(), now()); go(c, '/?sub=1#news'); },
   '/unsubscribe': (c, f) => { db.run('DELETE FROM subscribers WHERE token=?', String(f.t || '')); return V.note(c, 'You are off the list', 'We will not email you again.', ['/', 'Go home']); },
-  '/admin': (c, f) => {
+  '/admin': async (c, f) => {
     boss(c); const i = id(f.id), done = (m) => adminPage(c, m);
     if (f.kind === 'job' && f.action === 'approve') { db.run("UPDATE jobs SET status='live',expires=? WHERE id=?", now() + 30 * DAY, i); db.run("UPDATE reports SET done=1 WHERE kind='job' AND target=?", i); return done('Job is live for 30 days.'); }
     if (f.kind === 'job' && f.action === 'reject') { db.run("UPDATE jobs SET status='rejected' WHERE id=?", i); db.run("UPDATE reports SET done=1 WHERE kind='job' AND target=?", i); return done('Job rejected.'); }
@@ -277,6 +300,15 @@ const POST = {
     }
     if (KIND[f.kind] && ['keep', 'remove'].includes(f.action)) { const keep = f.action === 'keep'; if (f.kind === 'job') db.run('UPDATE jobs SET status=? WHERE id=?', keep ? 'live' : 'rejected', i); else db.run(`UPDATE ${KIND[f.kind]} SET hidden=? WHERE id=?`, keep ? 0 : 1, i); db.run('UPDATE reports SET done=1 WHERE kind=? AND target=?', f.kind, i); return done(keep ? 'Kept.' : 'Hidden.'); }
     if (f.kind === 'story' && f.action === 'delete') { for (const x of db.all('SELECT id FROM story_comments WHERE story_id=?', i)) drop('reply', x.id); db.run('DELETE FROM stories WHERE id=?', i); return done('Story deleted.'); }
+    if (f.kind === 'message' && f.action === 'reply') {
+      const x = db.get('SELECT * FROM messages WHERE id=?', i); if (!x || !MAIL) throw new Stop(404, 'That message no dey.');
+      const bad = (e) => { c.status = 422; return adminPage(c, '', { error: e, draft: { id: i, text: f.body } }); };
+      if (x.done || sending.has(i)) return bad('That message was already answered.');
+      let text; try { text = need(f.body, 2, 5000, 'Your reply'); limit('reply', 60, HOUR); } catch (e) { return bad(e.message); }
+      sending.add(i);
+      try { await sendMail({ to: x.email, copy: MAIL.user, subject: 'Your message to HowUDey', text: `${text}\n\nHowUDey team\n${c.site}\n\nYou wrote:\n${x.body.replace(/^/gm, '> ')}` }); } catch (e) { console.error('Reply was not sent:', e.message); return bad('Your reply was not sent. ' + e.message); } finally { sending.delete(i); }
+      db.run('UPDATE messages SET done=1 WHERE id=?', i); c.unread = unread(); return done(`Reply sent to ${x.email}. A copy is in ${MAIL.user}.`);
+    }
     if (f.kind === 'message' && f.action === 'done') { db.run('UPDATE messages SET done=1 WHERE id=?', i); c.unread = unread(); return done('Message marked as done.'); }
     if (f.kind === 'user') {
       const u = db.get('SELECT * FROM users WHERE id=?', i); if (!u || u.role === 'admin') throw new Stop(422, 'You cannot do that to this account.');
