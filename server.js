@@ -134,6 +134,13 @@ function drop(k, i) {
   });
   wipe(pics);
 }
+// Removes a member and their private details. Their posts stay as "Former member", unless posts is true.
+function erase(who, posts) {
+  const u = who.id;
+  if (posts) for (const k of ['topic', 'comment', 'reply']) for (const x of db.all(`SELECT id FROM ${KIND[k]} WHERE user_id=?`, who.id)) drop(k, x.id);
+  for (const a of db.all('SELECT id FROM ads WHERE user_id=?', u)) drop('ad', a.id);
+  db.tx(() => { for (const j of db.all('SELECT id FROM jobs WHERE user_id=?', u)) db.run("DELETE FROM reports WHERE kind='job' AND target=?", j.id); for (const t of ['jobs', 'saves', 'votes', 'pollvotes', 'reports', 'sessions', 'resets', 'messages']) db.run(`DELETE FROM ${t} WHERE user_id=?`, u); db.run('DELETE FROM subscribers WHERE email=?', who.email); db.run("UPDATE users SET email=NULL,pass=NULL,name='Former member '||id WHERE id=?", u); });
+}
 function topicPage(c, i, error, draft) {
   const t = db.get(`SELECT ${F} FROM topics t JOIN users u ON u.id=t.user_id WHERE t.id=?`, uid(c), i);
   if (!t || (t.hidden && c.user?.role !== 'admin' && t.user_id !== uid(c))) throw new Stop(404, 'That gist no dey again.');
@@ -238,9 +245,7 @@ const POST = {
     member(c); limit('pw:' + c.user.id, 10, HOUR);
     if (c.user.role === 'admin') { c.status = 422; return me(c, { error: 'The admin account cannot be deleted here.' }); }
     if (!await check(String(f.password || ''), c.user.pass)) { c.status = 422; return me(c, { error: 'Password is not correct.' }); }
-    const u = c.user.id;
-    for (const a of db.all('SELECT id FROM ads WHERE user_id=?', u)) drop('ad', a.id);
-    db.tx(() => { for (const j of db.all('SELECT id FROM jobs WHERE user_id=?', u)) db.run("DELETE FROM reports WHERE kind='job' AND target=?", j.id); for (const t of ['jobs', 'saves', 'votes', 'pollvotes', 'reports', 'sessions', 'resets', 'messages']) db.run(`DELETE FROM ${t} WHERE user_id=?`, u); db.run('DELETE FROM subscribers WHERE email=?', c.user.email); db.run("UPDATE users SET email=NULL,pass=NULL,name='Former member '||id WHERE id=?", u); });
+    erase(c.user);
     cookie(c, 'hud_s', '', 0); c.user = null; return V.note(c, 'Account deleted', 'Go well. You can come back any time.', ['/', 'Go home']);
   },
   '/new': (c, f) => { member(c); return again(c, (e) => V.newTopic(c, f, e), () => {
@@ -328,6 +333,7 @@ const POST = {
     if (f.kind === 'user') {
       const u = db.get('SELECT * FROM users WHERE id=?', i); if (!u || u.role === 'admin') throw new Stop(422, 'You cannot do that to this account.');
       if (f.action === 'ban') { db.run('UPDATE users SET banned=1 WHERE id=?', i); db.run('DELETE FROM sessions WHERE user_id=?', i); for (const t of ['jobs', 'ads']) db.run(`UPDATE ${t} SET status='rejected' WHERE user_id=? AND status IN ('live','pending')`, i); return done(u.name + ' is suspended. Their jobs and ads are off the site.'); }
+      if (f.action === 'erase' && u.email) { erase(u, f.posts === '1'); return done(u.name + (f.posts === '1' ? ' and all their posts are deleted.' : ' is deleted. Their posts now show "Former member".')); }
       if (f.action === 'unban') { db.run('UPDATE users SET banned=0 WHERE id=?', i); return done(u.name + ' is restored.'); }
       if (f.action === 'reset' && u.email) { const t = token(); db.run('DELETE FROM resets WHERE user_id=?', i); db.run('INSERT INTO resets VALUES(?,?,?)', sha(t), i, now() + DAY); return done(`Send this link only to ${u.email}. It works once, for 24 hours: ${c.site}/reset?t=${t}`); }
     }
