@@ -318,8 +318,8 @@ const GET = {
   '/admin': (c) => { boss(c); return adminPage(c); },
   '/admin/visitors': (c) => { boss(c); return visitorsPage(c); },
   '/admin/letter': (c) => { boss(c); return letterPage(c, { v: { stories: '1' } }); },
-  '/robots.txt': (c) => { c.type = 'text/plain; charset=utf-8'; return `User-agent: *\nDisallow: /admin\nDisallow: /account\nDisallow: /search\nDisallow: /reset\nDisallow: /confirm\nDisallow: /auth\nSitemap: ${c.site}/sitemap.xml\n`; },
-  '/sitemap.xml': (c) => { c.type = 'application/xml'; const u = ['/', '/community', '/jobs', '/market', '/stories', '/contact', '/rules', ...db.all('SELECT id FROM topics WHERE hidden=0 ORDER BY id DESC LIMIT 5000').map((t) => '/t/' + t.id), ...db.all("SELECT id FROM jobs WHERE status='live' AND expires>? LIMIT 5000", now()).map((t) => '/jobs/' + t.id), ...db.all("SELECT id FROM ads WHERE status='live' AND expires>? LIMIT 5000", now()).map((t) => '/market/' + t.id), ...db.all('SELECT id FROM stories LIMIT 5000').map((t) => '/stories/' + t.id)]; return `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${u.map((x) => `<url><loc>${c.site}${x}</loc></url>`).join('')}</urlset>`; },
+  '/robots.txt': (c) => { c.type = 'text/plain; charset=utf-8'; return `User-agent: *\nDisallow: /admin\nDisallow: /account\nDisallow: /search\nDisallow: /reset\nDisallow: /confirm\nDisallow: /auth\nSitemap: ${c.home}/sitemap.xml\n`; },
+  '/sitemap.xml': (c) => { c.type = 'application/xml'; const u = ['/', '/community', '/jobs', '/market', '/stories', '/contact', '/rules', ...db.all('SELECT id FROM topics WHERE hidden=0 ORDER BY id DESC LIMIT 5000').map((t) => '/t/' + t.id), ...db.all("SELECT id FROM jobs WHERE status='live' AND expires>? LIMIT 5000", now()).map((t) => '/jobs/' + t.id), ...db.all("SELECT id FROM ads WHERE status='live' AND expires>? LIMIT 5000", now()).map((t) => '/market/' + t.id), ...db.all('SELECT id FROM stories LIMIT 5000').map((t) => '/stories/' + t.id)]; return `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${u.map((x) => `<url><loc>${c.home}${x}</loc></url>`).join('')}</urlset>`; },
   '/health': (c) => { db.get('SELECT 1'); c.type = 'text/plain'; return 'ok'; }
 };
 const unread = () => db.get('SELECT count(*) n FROM messages WHERE done=0').n;
@@ -574,7 +574,7 @@ async function readForm(req, max) {
   return Object.fromEntries(new URLSearchParams(Buffer.concat(parts).toString('utf8')));
 }
 async function handle(req, res) {
-  const c = { method: req.method === 'HEAD' ? 'GET' : req.method, set: [], status: 200, type: 'text/html; charset=utf-8', v: ver, mail: !!MAIL, google: !!GOOGLE && !/FBAN|FBAV|Instagram|; wv\)/.test(req.headers['user-agent'] || ''), contact: MAIL ? MAIL.user : str(E.CONTACT_EMAIL, 200), user: null, cookies: {} };
+  const c = { method: req.method === 'HEAD' ? 'GET' : req.method, set: [], status: 200, type: 'text/html; charset=utf-8', v: ver, home: siteUrl(), mail: !!MAIL, google: !!GOOGLE && !/FBAN|FBAV|Instagram|; wv\)/.test(req.headers['user-agent'] || ''), contact: MAIL ? MAIL.user : str(E.CONTACT_EMAIL, 200), user: null, cookies: {} };
   let out;
   try {
     const host = req.headers.host || 'localhost';
