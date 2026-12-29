@@ -319,7 +319,7 @@ const POST = {
       db.run("UPDATE reports SET done=1 WHERE kind='ad' AND target=?", i); return done(yes ? 'Ad is live.' : 'Ad rejected.');
     }
     if (KIND[f.kind] && ['keep', 'remove'].includes(f.action)) { const keep = f.action === 'keep'; if (f.kind === 'job') db.run('UPDATE jobs SET status=? WHERE id=?', keep ? 'live' : 'rejected', i); else db.run(`UPDATE ${KIND[f.kind]} SET hidden=? WHERE id=?`, keep ? 0 : 1, i); db.run('UPDATE reports SET done=1 WHERE kind=? AND target=?', f.kind, i); return done(keep ? 'Kept.' : 'Hidden.'); }
-    if (f.kind === 'story' && f.action === 'delete') { for (const x of db.all('SELECT id FROM story_comments WHERE story_id=?', i)) drop('reply', x.id); db.run('DELETE FROM stories WHERE id=?', i); return done('Story deleted.'); }
+    if (f.kind === 'story' && f.action === 'delete') { for (const x of db.all('SELECT id FROM story_comments WHERE story_id=?', i)) drop('reply', x.id); const s = db.get('SELECT img FROM stories WHERE id=?', i); db.run('DELETE FROM stories WHERE id=?', i); if (s) wipe([s.img]); return done('Story deleted.'); }
     if (f.kind === 'message' && f.action === 'reply') {
       const x = db.get('SELECT * FROM messages WHERE id=?', i); if (!x || !MAIL) throw new Stop(404, 'That message no dey.');
       const bad = (e) => { c.status = 422; return adminPage(c, '', { error: e, draft: { id: i, text: f.body } }); };
@@ -339,10 +339,11 @@ const POST = {
     }
     throw new Stop(422, 'Unknown action.');
   },
-  '/admin/story': (c, f) => { boss(c); const i = f.id ? id(f.id) : 0; if (i && !db.get('SELECT 1 FROM stories WHERE id=?', i)) throw new Stop(404, 'That story no dey again.');
+  '/admin/story': (c, f) => { boss(c); const i = f.id ? id(f.id) : 0, old = i ? db.get('SELECT img FROM stories WHERE id=?', i) : null; if (i && !old) throw new Stop(404, 'That story no dey again.');
     return again(c, (e) => V.editStory(c, { ...f, id: i || '' }, e), () => {
-      const v = [need(f.title, 5, 120, 'Headline').replace(/\n/g, ' '), pick(f.cat, Object.keys(V.CATS), 'topic'), pick(f.img, Object.keys(V.IMGS), 'picture'), need(f.body, 20, 20000, 'Story')];
-      if (i) { db.run('UPDATE stories SET title=?,cat=?,img=?,body=?,edited=? WHERE id=?', ...v, now(), i); return go(c, '/stories/' + i); }
+      const v = [need(f.title, 5, 120, 'Headline').replace(/\n/g, ' '), pick(f.cat, Object.keys(V.CATS), 'topic'), pick(f.img, [...Object.keys(V.IMGS), ...(old ? [old.img] : [])], 'picture'), need(f.body, 20, 20000, 'Story')];
+      const [own] = savePhotos({ photo1: f.photo1 }); if (own) v[2] = own;
+      if (i) { db.run('UPDATE stories SET title=?,cat=?,img=?,body=?,edited=? WHERE id=?', ...v, now(), i); if (old.img !== v[2]) wipe([old.img]); return go(c, '/stories/' + i); }
       go(c, '/stories/' + db.run('INSERT INTO stories(title,cat,img,body,created) VALUES(?,?,?,?,?)', ...v, now()).lastInsertRowid);
     }); },
   '/admin/backup': (c) => { boss(c); const p = path.join(DATA, `backup-${token()}.db`); try { db.raw.exec(`VACUUM INTO '${p.replace(/'/g, "''")}'`); c.type = 'application/octet-stream'; c.file = `howudey-${lagosDay()}.db`; return fs.readFileSync(p); } finally { fs.rmSync(p, { force: true }); } },
@@ -392,7 +393,7 @@ async function handle(req, res) {
       let from; try { from = new URL(req.headers.origin).host; } catch { /* none */ }
       if (from !== host) throw new Stop(403, 'This form came from another site. Open HowUDey and try again.');
       if (!Object.hasOwn(POST, c.path)) throw new Stop(404, 'That page no dey.');
-      c.form = await readForm(req, c.path === '/market/new' && c.user ? 27e5 : 1e5); out = await POST[c.path](c, c.form);
+      c.form = await readForm(req, c.path === '/market/new' && c.user ? 27e5 : c.path === '/admin/story' && c.user?.role === 'admin' ? 8e5 : 1e5); out = await POST[c.path](c, c.form);
     } else throw new Stop(405, 'Not allowed.');
   } catch (e) {
     if (!(e instanceof Stop)) { console.error(new Date().toISOString(), req.method, c.path, e); e = new Stop(500, 'Something spoil for our side. Try again soon.'); }
