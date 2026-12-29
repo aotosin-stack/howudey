@@ -207,6 +207,14 @@ function checkName(name) {
   if (/\p{L}/u.test(name.replace(/\p{Script=Latin}/gu, '')) || /\p{M}{3}/u.test(name)) throw new Stop(422, 'Please write your name with ordinary letters, such as A to Z, ọ, ẹ or ṣ.');
   if (reserved(name)) throw new Stop(422, 'That name is reserved. Choose another.');
 }
+// A name is free when nobody has it, and nobody else gave it up in the last 90 days.
+const freeName = (name, me = 0) => { if (db.get('SELECT 1 FROM users WHERE name=? AND id!=?', name, me) || db.get('SELECT 1 FROM names WHERE old=? AND user_id!=? AND at>?', name, me, now() - 90 * DAY)) throw new Stop(422, 'Somebody has that name already. Choose another.'); };
+const nameWait = (i) => { const x = db.get('SELECT at,admin FROM names WHERE user_id=? ORDER BY id DESC LIMIT 1', i); return x && x.at + 30 * DAY > now() ? { until: x.at + 30 * DAY, admin: x.admin } : null; };
+function rename(c, u, value, admin) {
+  const name = need(value, 2, 24, 'Name'); checkName(name); noLinks(c, name); if (hasLink(name)) throw new Stop(422, 'A name cannot be a web address.');
+  if (name === u.name) throw new Stop(422, 'That is already the name.'); freeName(name, u.id);
+  db.tx(() => { db.run('INSERT INTO names(user_id,old,admin,at) VALUES(?,?,?,?)', u.id, u.name, admin, now()); db.run('UPDATE users SET name=? WHERE id=?', name, u.id); }); return name;
+}
 const letterPage = (c, x = {}) => V.letter(c, { v: {}, ...x, on: !!MAIL, people: db.get('SELECT count(*) n FROM subscribers WHERE confirmed=1').n, waiting: db.get('SELECT count(*) n FROM subscribers WHERE confirmed=0').n, letters: db.all('SELECT * FROM letters ORDER BY id DESC LIMIT 20') });
 function moodData(c) {
   const day = lagosDay(), counts = V.MOODS.map(() => 0);
@@ -267,7 +275,7 @@ function erase(who, posts) {
   const u = who.id;
   if (posts) for (const k of ['topic', 'comment', 'reply']) for (const x of db.all(`SELECT id FROM ${KIND[k]} WHERE user_id=?`, who.id)) drop(k, x.id);
   for (const a of db.all('SELECT id FROM ads WHERE user_id=?', u)) drop('ad', a.id);
-  db.tx(() => { for (const j of db.all('SELECT id FROM jobs WHERE user_id=?', u)) db.run("DELETE FROM reports WHERE kind='job' AND target=?", j.id); for (const t of ['jobs', 'saves', 'votes', 'pollvotes', 'reports', 'sessions', 'resets', 'confirms', 'notices', 'messages']) db.run(`DELETE FROM ${t} WHERE user_id=?`, u); db.run('DELETE FROM subscribers WHERE email=?', who.email); db.run('DELETE FROM letter_to WHERE email=?', who.email); db.run("UPDATE users SET email=NULL,pass=NULL,nkey=NULL,google=NULL,name='Former member '||id WHERE id=?", u); });
+  db.tx(() => { for (const j of db.all('SELECT id FROM jobs WHERE user_id=?', u)) db.run("DELETE FROM reports WHERE kind='job' AND target=?", j.id); for (const t of ['jobs', 'saves', 'votes', 'pollvotes', 'reports', 'sessions', 'resets', 'confirms', 'notices', 'messages', 'names']) db.run(`DELETE FROM ${t} WHERE user_id=?`, u); db.run('DELETE FROM subscribers WHERE email=?', who.email); db.run('DELETE FROM letter_to WHERE email=?', who.email); db.run("UPDATE users SET email=NULL,pass=NULL,nkey=NULL,google=NULL,name='Former member '||id WHERE id=?", u); });
 }
 function topicPage(c, i, error, draft) {
   const t = db.get(`SELECT ${F} FROM topics t JOIN users u ON u.id=t.user_id WHERE t.id=?`, uid(c), i);
@@ -283,7 +291,7 @@ function storyPage(c, i, error, draft) {
   return V.story(c, s, { comments, error, draft });
 }
 const STORIES = 'SELECT s.*,(SELECT count(*) FROM story_comments WHERE story_id=s.id AND hidden=0) replies FROM stories s ORDER BY s.id DESC LIMIT ';
-const me = (c, x = {}) => V.account(c, { ...x, saved: db.all("SELECT j.* FROM saves s JOIN jobs j ON j.id=s.job_id WHERE s.user_id=? AND j.status='live' ORDER BY j.id DESC", c.user.id), jobs: db.all('SELECT * FROM jobs WHERE user_id=? ORDER BY id DESC LIMIT 50', c.user.id), topics: db.all('SELECT id,title FROM topics WHERE user_id=? ORDER BY id DESC LIMIT 50', c.user.id), ads: db.all('SELECT * FROM ads WHERE user_id=? ORDER BY id DESC LIMIT 50', c.user.id).map((x) => ({ ...x, status: x.status === 'live' && x.expires < now() ? 'expired' : x.status })) });
+const me = (c, x = {}) => V.account(c, { ...x, wait: nameWait(c.user.id), saved: db.all("SELECT j.* FROM saves s JOIN jobs j ON j.id=s.job_id WHERE s.user_id=? AND j.status='live' ORDER BY j.id DESC", c.user.id), jobs: db.all('SELECT * FROM jobs WHERE user_id=? ORDER BY id DESC LIMIT 50', c.user.id), topics: db.all('SELECT id,title FROM topics WHERE user_id=? ORDER BY id DESC LIMIT 50', c.user.id), ads: db.all('SELECT * FROM ads WHERE user_id=? ORDER BY id DESC LIMIT 50', c.user.id).map((x) => ({ ...x, status: x.status === 'live' && x.expires < now() ? 'expired' : x.status })) });
 // Shows the form again with what the person typed when something is wrong.
 const again = (c, view, fn) => { const bad = (e) => { if (!(e instanceof Stop) || ![422, 429].includes(e.code)) throw e; c.status = e.code; return view(e.message); }; try { const r = fn(); return r instanceof Promise ? r.catch(bad) : r; } catch (e) { return bad(e); } };
 
@@ -329,7 +337,7 @@ function confirmed(c, r) { db.run('UPDATE users SET verified=1 WHERE id=?', r.us
 function adminPage(c, msg, x = {}) {
   const n = (s, ...a) => db.get('SELECT count(*) n FROM ' + s, ...a).n, m = str(c.url.searchParams.get('m'), 100);
   const reports = db.all('SELECT kind,target,count(*) n FROM reports WHERE done=0 GROUP BY kind,target ORDER BY n DESC LIMIT 100').map((r) => { const x = db.get(`SELECT x.*,u.name uname,u.id uid FROM ${KIND[r.kind]} x JOIN users u ON u.id=x.user_id WHERE x.id=?`, r.target); return x && { ...r, uid: x.uid, name: x.uname, hidden: listed(r.kind) ? x.status !== 'live' : x.hidden, text: (x.title || x.body).slice(0, 300), link: r.kind === 'reply' ? `/stories/${x.story_id}#c${x.id}` : r.kind === 'comment' ? `/t/${x.topic_id}#c${x.id}` : r.kind === 'job' ? '/jobs/' + x.id : r.kind === 'ad' ? '/market/' + x.id : '/t/' + x.id }; }).filter(Boolean);
-  flush(); return V.admin(c, { msg, m, ...x, visitors: db.get('SELECT count(*) n FROM visit_people WHERE day=?', lagosDay()).n, mail: MAIL?.user, old: db.all('SELECT * FROM messages WHERE done=1 ORDER BY id DESC LIMIT 20'), messages: db.all('SELECT * FROM messages WHERE done=0 ORDER BY id DESC LIMIT 100'), members: m ? db.all(`SELECT * FROM users WHERE email IS NOT NULL AND ${has(['name', 'email'])} LIMIT 20`, m.toLowerCase(), m.toLowerCase()) : [], reports,
+  flush(); return V.admin(c, { msg, m, ...x, visitors: db.get('SELECT count(*) n FROM visit_people WHERE day=?', lagosDay()).n, mail: MAIL?.user, old: db.all('SELECT * FROM messages WHERE done=1 ORDER BY id DESC LIMIT 20'), messages: db.all('SELECT * FROM messages WHERE done=0 ORDER BY id DESC LIMIT 100'), members: m ? db.all(`SELECT * FROM users WHERE email IS NOT NULL AND (${has(['name', 'email'])} OR id IN (SELECT user_id FROM names WHERE ${has(['old'])})) LIMIT 20`, m.toLowerCase(), m.toLowerCase(), m.toLowerCase()).map((u) => ({ ...u, names: db.all('SELECT old,admin,at FROM names WHERE user_id=? ORDER BY id DESC LIMIT 10', u.id) })) : [], reports,
     n: { users: n('users WHERE email IS NOT NULL'), topics: n('topics'), comments: n('comments') + n('story_comments'), jobs: n("jobs WHERE status='live' AND expires>?", now()), moods: n('moods WHERE day=?', lagosDay()), subs: n('subscribers WHERE confirmed=1') },
     pending: db.all("SELECT j.*,u.name,u.email FROM jobs j JOIN users u ON u.id=j.user_id WHERE status='pending' ORDER BY j.id LIMIT 100"), pendingAds: db.all("SELECT a.*,u.name,u.email FROM ads a JOIN users u ON u.id=a.user_id WHERE status='pending' ORDER BY a.id LIMIT 100"), stories: db.all('SELECT id,title FROM stories ORDER BY id DESC LIMIT 30') });
 }
@@ -350,7 +358,7 @@ const POST = {
     noLinks(c, name); limit('join:' + c.ip, 60, HOUR);
     const h = await hash(pw);
     if (email === adminMail || db.get('SELECT 1 FROM users WHERE email=?', email)) throw new Stop(422, 'That email already has an account. Sign in instead.');
-    if (db.get('SELECT 1 FROM users WHERE name=?', name)) throw new Stop(422, 'Somebody has that name already. Choose another.');
+    freeName(name);
     const u = { id: db.run('INSERT INTO users(email,name,pass,created,verified) VALUES(?,?,?,?,?)', email, name, h, now(), MAIL ? 0 : 1).lastInsertRowid, email, name };
     signIn(c, u.id);
     if (f.news === '1') { db.run('INSERT OR IGNORE INTO subscribers(email,token,created) VALUES(?,?,?)', email, token(), now()); if (!MAIL) db.run('UPDATE subscribers SET confirmed=1 WHERE email=?', email); }
@@ -361,7 +369,7 @@ const POST = {
     const name = need(f.name, 2, 24, 'Name'); checkName(name); if (f.ok !== '1') throw new Stop(422, 'Please confirm your age and accept the terms.');
     noLinks(c, name); limit('join:' + c.ip, 60, HOUR);
     if (db.get('SELECT 1 FROM users WHERE email=? OR google=?', r.email, r.google)) throw new Stop(422, 'That email already has an account. Sign in instead.');
-    if (db.get('SELECT 1 FROM users WHERE name=?', name)) throw new Stop(422, 'Somebody has that name already. Choose another.');
+    freeName(name);
     const ok = r.sure || !MAIL ? 1 : 0, u = { id: db.run('INSERT INTO users(email,name,pass,created,verified,google) VALUES(?,?,NULL,?,?,?)', r.email, name, now(), ok, r.google).lastInsertRowid, email: r.email, name };
     db.run('DELETE FROM gjoin WHERE google=?', r.google); cookie(c, 'hud_j', '', 0); signIn(c, u.id);
     if (f.news === '1') { db.run('INSERT OR IGNORE INTO subscribers(email,token,created) VALUES(?,?,?)', r.email, token(), now()); if (ok) db.run('UPDATE subscribers SET confirmed=1 WHERE email=?', r.email); }
@@ -493,6 +501,13 @@ const POST = {
   },
   '/subscribed': (c, f) => { if (!db.run('UPDATE subscribers SET confirmed=1 WHERE token=?', String(f.t || '')).changes) throw new Stop(404, 'That link no longer works. Please subscribe again.'); return V.note(c, 'You are on the list', 'Thank you! The next HowUDey update will come to your inbox.', ['/', 'Go to HowUDey']); },
   '/quiet': (c, f) => { db.run('UPDATE users SET notify=0 WHERE nkey=?', String(f.t || '')); return V.note(c, 'Reply emails are off', 'You can turn them on again on your account page.', ['/', 'Go home']); },
+  '/account/name': (c, f) => {
+    member(c); const bad = (error) => { c.status = 422; return me(c, { error, name: str(f.name, 40) }); };
+    if (c.user.role === 'admin') return bad('The admin name cannot be changed here.');
+    if (nameWait(c.user.id)) return bad('You can change your name once every 30 days.');
+    try { limit('name:' + c.user.id, 20, HOUR); c.user.name = rename(c, c.user, f.name, 0); } catch (e) { if (!(e instanceof Stop)) throw e; return bad(e.message); }
+    return me(c, { msg: `Your name is now ${c.user.name}. Your old posts show it too.` });
+  },
   '/account/notify': (c, f) => { member(c); db.run('UPDATE users SET notify=? WHERE id=?', f.on === '1' ? 1 : 0, c.user.id); c.user.notify = f.on === '1' ? 1 : 0; return me(c, { msg: f.on === '1' ? 'We will email you when somebody replies.' : 'Reply emails are off.' }); },
   '/unsubscribe': (c, f) => { leaveList(String(f.t || '')); return V.note(c, 'You are off the list', 'We will not email you again.', ['/', 'Go home']); },
   '/admin': async (c, f) => {
@@ -520,6 +535,7 @@ const POST = {
       const u = db.get('SELECT * FROM users WHERE id=?', i); if (!u || u.role === 'admin') throw new Stop(422, 'You cannot do that to this account.');
       if (f.action === 'ban') { db.run('UPDATE users SET banned=1 WHERE id=?', i); db.run('DELETE FROM sessions WHERE user_id=?', i); for (const t of ['jobs', 'ads']) db.run(`UPDATE ${t} SET status='rejected' WHERE user_id=? AND status IN ('live','pending')`, i); return done(u.name + ' is suspended. Their jobs and ads are off the site.'); }
       if (f.action === 'erase' && u.email) { erase(u, f.posts === '1'); return done(u.name + (f.posts === '1' ? ' and all their posts are deleted.' : ' is deleted. Their posts now show "Former member".')); }
+      if (f.action === 'rename' && u.email) { try { return done(`${u.name} is now called ${rename(c, u, f.name, 1)}.`); } catch (e) { if (!(e instanceof Stop)) throw e; c.status = 422; return adminPage(c, '', { error: e.message }); } }
       if (f.action === 'verify') { db.run('UPDATE users SET verified=1 WHERE id=?', i); return done(u.name + ' is confirmed.'); }
       if (f.action === 'unban') { db.run('UPDATE users SET banned=0 WHERE id=?', i); return done(u.name + ' is restored.'); }
       if (f.action === 'reset' && u.email) { const t = token(); db.run('DELETE FROM resets WHERE user_id=?', i); db.run('INSERT INTO resets VALUES(?,?,?)', sha(t), i, now() + DAY); return done(`Send this link only to ${u.email}. It works once, for 24 hours: ${c.site}/reset?t=${t}`); }
