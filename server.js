@@ -162,11 +162,12 @@ const GET = {
   '/join': (c) => c.user ? go(c, '/account') : V.auth(c, 'join', { next: local(c.url.searchParams.get('next')) }),
   '/login': (c) => c.user ? go(c, '/account') : V.auth(c, 'login', { next: local(c.url.searchParams.get('next')) }),
   '/account': (c) => { member(c); return me(c); },
+  '/forgot': (c) => V.forgot(c),
   '/reset': (c) => V.reset(c, str(c.url.searchParams.get('t'), 100)),
-  '/contact': (c) => V.contactForm(c, c.user ? { name: c.user.name, email: c.user.email } : {}),
+  '/contact': (c) => V.contactForm(c, c.user && c.user.role !== 'admin' ? { name: c.user.name, email: c.user.email } : {}),
   '/rules': V.rules, '/privacy': V.privacy, '/terms': V.terms,
   '/admin': (c) => { boss(c); return adminPage(c); },
-  '/robots.txt': (c) => { c.type = 'text/plain; charset=utf-8'; return `User-agent: *\nDisallow: /admin\nDisallow: /account\nDisallow: /search\nSitemap: ${c.site}/sitemap.xml\n`; },
+  '/robots.txt': (c) => { c.type = 'text/plain; charset=utf-8'; return `User-agent: *\nDisallow: /admin\nDisallow: /account\nDisallow: /search\nDisallow: /reset\nSitemap: ${c.site}/sitemap.xml\n`; },
   '/sitemap.xml': (c) => { c.type = 'application/xml'; const u = ['/', '/community', '/jobs', '/market', '/stories', '/contact', '/rules', ...db.all('SELECT id FROM topics WHERE hidden=0 ORDER BY id DESC LIMIT 5000').map((t) => '/t/' + t.id), ...db.all("SELECT id FROM jobs WHERE status='live' AND expires>? LIMIT 5000", now()).map((t) => '/jobs/' + t.id), ...db.all("SELECT id FROM ads WHERE status='live' AND expires>? LIMIT 5000", now()).map((t) => '/market/' + t.id), ...db.all('SELECT id FROM stories LIMIT 5000').map((t) => '/stories/' + t.id)]; return `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${u.map((x) => `<url><loc>${c.site}${x}</loc></url>`).join('')}</urlset>`; },
   '/health': (c) => { db.get('SELECT 1'); c.type = 'text/plain'; return 'ok'; }
 };
@@ -212,11 +213,20 @@ const POST = {
     const p = String(f.password || ''); if (p.length < 10 || p.length > 200) { c.status = 422; return me(c, { error: 'Use a password of 10 characters or more.' }); }
     db.run('UPDATE users SET pass=? WHERE id=?', await hash(p), c.user.id); db.run('DELETE FROM sessions WHERE user_id=?', c.user.id); db.run('DELETE FROM resets WHERE user_id=?', c.user.id); signIn(c, c.user.id); return me(c, { msg: 'Password changed. Other devices are signed out.' });
   },
+  '/forgot': (c, f) => again(c, (e) => V.forgot(c, f, e), () => {
+    if (!MAIL) throw new Stop(404, 'That page no dey.');
+    const email = mail(f.email); limit('forgot:' + c.ip, 60, HOUR); limit('forgot:' + email, 3, HOUR); limit('forgot', 500, DAY);
+    // The answer is the same for every address, so nobody can use this page to find out who has an account.
+    const u = db.get('SELECT * FROM users WHERE email=? AND banned=0', email);
+    if (u) { const t = token(); db.run('INSERT INTO resets VALUES(?,?,?)', sha(t), u.id, now() + HOUR); sendMail({ to: u.email, subject: 'Choose a new HowUDey password', text: `Hello ${u.name},\n\nSomebody asked for a new password for your HowUDey account. Open this link to choose one:\n\n${c.site}/reset?t=${t}\n\nThe link works once, for 1 hour.\n\nIf you did not ask for this, ignore this email. Your password has not changed.\n\nHowUDey team\n${c.site}` }).catch((e) => console.error('Password email was not sent:', e.message)); }
+    return V.note(c, 'Check your email', `If ${email} has a HowUDey account, we have sent it a link to choose a new password. The link works for 1 hour. Nothing after a few minutes? Check your spam folder.`, ['/login', 'Back to sign in']);
+  }),
   '/reset': async (c, f) => {
     limit('reset:' + c.ip, 60, HOUR); const t = sha(String(f.token || '')), p = String(f.password || '');
     if (p.length < 10 || p.length > 200) { c.status = 422; return V.reset(c, str(f.token, 100), 'Use a password of 10 characters or more.'); }
-    const h = await hash(p), r = db.get('SELECT user_id FROM resets WHERE token=? AND expires>?', t, now()); if (!r) throw new Stop(422, 'That link has expired. Ask for a new one.');
+    const h = await hash(p), r = db.get('SELECT user_id FROM resets WHERE token=? AND expires>?', t, now()); if (!r) { c.status = 422; return V.note(c, 'That link no longer works', 'It has expired or was already used. Ask for a new one.', MAIL ? ['/forgot', 'Get a new link'] : ['/contact', 'Contact us']); }
     db.tx(() => { db.run('UPDATE users SET pass=? WHERE id=?', h, r.user_id); db.run('DELETE FROM resets WHERE user_id=?', r.user_id); db.run('DELETE FROM sessions WHERE user_id=?', r.user_id); });
+    hits.delete('login:' + db.get('SELECT email FROM users WHERE id=?', r.user_id).email.toLowerCase());
     return V.note(c, 'Password saved', 'You can sign in with it now.', ['/login', 'Sign in']);
   },
   '/account/delete': async (c, f) => {
@@ -353,7 +363,7 @@ async function readForm(req, max) {
   return Object.fromEntries(new URLSearchParams(Buffer.concat(parts).toString('utf8')));
 }
 async function handle(req, res) {
-  const c = { method: req.method === 'HEAD' ? 'GET' : req.method, set: [], status: 200, type: 'text/html; charset=utf-8', v: ver, contact: str(E.CONTACT_EMAIL, 200), user: null, cookies: {} };
+  const c = { method: req.method === 'HEAD' ? 'GET' : req.method, set: [], status: 200, type: 'text/html; charset=utf-8', v: ver, mail: !!MAIL, contact: MAIL ? MAIL.user : str(E.CONTACT_EMAIL, 200), user: null, cookies: {} };
   let out;
   try {
     const host = req.headers.host || 'localhost';
