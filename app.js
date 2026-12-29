@@ -58,7 +58,7 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').cat
 document.querySelectorAll('[data-copy]').forEach((b) => {
   b.hidden = false;
   b.onclick = async () => {
-    try { await navigator.clipboard.writeText(b.dataset.copy); b.textContent = 'Link copied'; setTimeout(() => { b.textContent = 'Copy link'; }, 2500); }
+    try { await navigator.clipboard.writeText(b.dataset.copy); const said = b.parentNode.querySelector('.said'); said.textContent = 'Link copied'; setTimeout(() => { said.textContent = ''; }, 2500); }
     catch { const i = document.createElement('input'); i.value = b.dataset.copy; i.readOnly = true; i.setAttribute('aria-label', 'Link'); b.replaceWith(i); i.select(); }
   };
 });

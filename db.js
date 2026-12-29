@@ -33,6 +33,7 @@ CREATE INDEX IF NOT EXISTS ads_status ON ads(status, expires);
 CREATE TABLE IF NOT EXISTS story_comments(id INTEGER PRIMARY KEY, story_id INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
   user_id INTEGER NOT NULL REFERENCES users(id), body TEXT NOT NULL, hidden INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS story_comments_story ON story_comments(story_id);
+CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, user_id INTEGER, name TEXT NOT NULL, email TEXT NOT NULL, topic TEXT NOT NULL, body TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS subscribers(email TEXT PRIMARY KEY COLLATE NOCASE, token TEXT NOT NULL UNIQUE, created INTEGER NOT NULL);
 `);
   // Added later: remembers when a story was changed.
