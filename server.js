@@ -129,6 +129,14 @@ function cookie(c, name, val, age) { c.set.push(`${name}=${val}; Path=/; HttpOnl
 function signIn(c, userId) { const t = token(); db.run('INSERT INTO sessions VALUES(?,?,?)', sha(t), userId, now() + 30 * DAY); cookie(c, 'hud_s', t, 30 * 86400); }
 const go = (c, to) => { c.redirect = to; };
 const member = (c) => { if (!c.user) { const f = c.form?.id; throw Object.assign(new Stop(401, ''), { next: c.method === 'GET' ? c.url.pathname + c.url.search : c.form?.back ? local(c.form.back) : (c.path === '/comment' || c.path === '/poll') && /^\d+$/.test(f) ? '/t/' + f : c.path === '/save' && /^\d+$/.test(f) ? '/jobs/' + f : '/' }); } return c.user; };
+// Posting, voting and contacting sellers need a confirmed email address.
+const full = (c) => { member(c); if (!c.unconfirmed) return c.user; const f = c.form?.id, ok = /^\d+$/.test(f || ''), back = c.method === 'GET' ? c.path : c.form?.back ? local(c.form.back) : ok && (c.path === '/comment' || c.path === '/poll') ? '/t/' + f : ok && c.path === '/story-comment' ? '/stories/' + f : '/'; throw Object.assign(new Stop(401, ''), { to: '/confirm?next=' + encodeURIComponent(back) }); };
+function sendWelcome(c, u, back) {
+  if (!MAIL) return;
+  limit('welcome', 500, DAY); limit('welcome:' + u.email.toLowerCase(), 4, HOUR);
+  const t = token(); db.run('INSERT INTO confirms VALUES(?,?,?,?)', sha(t), u.id, back, now() + 7 * DAY);
+  sendMail({ to: u.email, ...V.welcome(c.site, u.name, `${c.site}/confirm?t=${t}`) }).catch((e) => console.error('Welcome email was not sent:', e.message));
+}
 const boss = (c) => { if (member(c).role !== 'admin') throw new Stop(404, 'That page no dey.'); };
 const KIND = { topic: 'topics', comment: 'comments', job: 'jobs', ad: 'ads', reply: 'story_comments' };
 const target = (f, kinds) => { const k = pick(f.kind, kinds, 'type'), i = id(f.id), x = db.get(`SELECT * FROM ${KIND[k]} WHERE id=?`, i); if (!x) throw new Stop(404, 'That post no dey again.'); return [k, i, x]; };
@@ -147,7 +155,7 @@ function erase(who, posts) {
   const u = who.id;
   if (posts) for (const k of ['topic', 'comment', 'reply']) for (const x of db.all(`SELECT id FROM ${KIND[k]} WHERE user_id=?`, who.id)) drop(k, x.id);
   for (const a of db.all('SELECT id FROM ads WHERE user_id=?', u)) drop('ad', a.id);
-  db.tx(() => { for (const j of db.all('SELECT id FROM jobs WHERE user_id=?', u)) db.run("DELETE FROM reports WHERE kind='job' AND target=?", j.id); for (const t of ['jobs', 'saves', 'votes', 'pollvotes', 'reports', 'sessions', 'resets', 'messages']) db.run(`DELETE FROM ${t} WHERE user_id=?`, u); db.run('DELETE FROM subscribers WHERE email=?', who.email); db.run("UPDATE users SET email=NULL,pass=NULL,name='Former member '||id WHERE id=?", u); });
+  db.tx(() => { for (const j of db.all('SELECT id FROM jobs WHERE user_id=?', u)) db.run("DELETE FROM reports WHERE kind='job' AND target=?", j.id); for (const t of ['jobs', 'saves', 'votes', 'pollvotes', 'reports', 'sessions', 'resets', 'confirms', 'messages']) db.run(`DELETE FROM ${t} WHERE user_id=?`, u); db.run('DELETE FROM subscribers WHERE email=?', who.email); db.run("UPDATE users SET email=NULL,pass=NULL,name='Former member '||id WHERE id=?", u); });
 }
 function topicPage(c, i, error, draft) {
   const t = db.get(`SELECT ${F} FROM topics t JOIN users u ON u.id=t.user_id WHERE t.id=?`, uid(c), i);
@@ -170,26 +178,38 @@ const again = (c, view, fn) => { const bad = (e) => { if (!(e instanceof Stop) |
 const GET = {
   '/': (c) => { const hot = topics(c, { n: 5 }); return V.home(c, { hot: hot.slice(0, 4), lead: hot[0], mood: moodData(c), jobs: jobList({ n: 3 }).slice(0, 3), ads: adList({ n: 4 }).slice(0, 4), stories: db.all(STORIES + 4) }); },
   '/community': (c) => { const s = c.url.searchParams, cat = Object.hasOwn(V.CATS, s.get('c') || '') ? s.get('c') : '', q = str(s.get('q'), 80), sort = s.get('s') === 'new' ? 'new' : 'hot', p = pageNo(c), r = topics(c, { cat, q, sort, p }); return V.community(c, { cat, q, sort, p, topics: r.slice(0, 20), more: r.length > 20 }); },
-  '/new': (c) => { member(c); return V.newTopic(c, { cat: c.url.searchParams.get('c') }); },
+  '/new': (c) => { full(c); return V.newTopic(c, { cat: c.url.searchParams.get('c') }); },
   '/jobs': (c) => { const s = c.url.searchParams, q = str(s.get('q'), 80), place = V.PLACES.includes(s.get('place')) ? s.get('place') : '', p = pageNo(c), r = jobList({ q, place, p }); return V.jobs(c, { q, place, p, jobs: r.slice(0, 20), more: r.length > 20 }); },
-  '/jobs/new': (c) => { member(c); return V.newJob(c); },
+  '/jobs/new': (c) => { full(c); return V.newJob(c); },
   '/market': (c) => { const s = c.url.searchParams, q = str(s.get('q'), 80), cat = Object.hasOwn(V.ADCATS, s.get('cat') || '') ? s.get('cat') : '', place = V.ADPLACES.includes(s.get('place')) ? s.get('place') : '', p = pageNo(c), r = adList({ q, cat, place, p }); return V.market(c, { q, cat, place, p, ads: r.slice(0, 20), more: r.length > 20 }); },
-  '/market/new': (c) => { member(c); return V.newAd(c); },
+  '/market/new': (c) => { full(c); return V.newAd(c); },
   '/stories': (c) => V.stories(c, db.all(STORIES + 60)),
   '/search': (c) => { const q = str(c.url.searchParams.get('q'), 80); return V.search(c, { q, topics: q ? topics(c, { q }).slice(0, 20) : [], jobs: q ? jobList({ q }).slice(0, 20) : [], ads: q ? adList({ q, n: 8 }).slice(0, 8) : [] }); },
   '/join': (c) => c.user ? go(c, '/account') : V.auth(c, 'join', { next: local(c.url.searchParams.get('next')) }),
   '/login': (c) => c.user ? go(c, '/account') : V.auth(c, 'login', { next: local(c.url.searchParams.get('next')) }),
   '/account': (c) => { member(c); return me(c); },
   '/forgot': (c) => V.forgot(c),
+  '/confirm': (c) => {
+    const t = str(c.url.searchParams.get('t'), 100), back = local(c.url.searchParams.get('next'));
+    if (t) {
+      const r = db.get('SELECT x.user_id,x.back,u.verified FROM confirms x JOIN users u ON u.id=x.user_id WHERE x.token=? AND x.expires>?', sha(t), now());
+      if (!r) return V.note(c, 'That link no longer works', 'It has expired, or a newer one was sent.', c.user && !c.unconfirmed ? ['/', 'Go home'] : ['/confirm', 'Get a new link']);
+      // Mail programs open links by themselves to check them, so only the signed-in owner is confirmed at once. Anybody else presses a button first.
+      if (!r.verified && r.user_id !== uid(c)) return V.confirmButton(c, t);
+      return confirmed(c, r);
+    }
+    member(c); return c.unconfirmed ? V.confirm(c, { email: c.user.email, next: back }) : go(c, back);
+  },
   '/reset': (c) => V.reset(c, str(c.url.searchParams.get('t'), 100)),
   '/contact': (c) => V.contactForm(c, c.user && c.user.role !== 'admin' ? { name: c.user.name, email: c.user.email } : {}),
   '/rules': V.rules, '/privacy': V.privacy, '/terms': V.terms,
   '/admin': (c) => { boss(c); return adminPage(c); },
-  '/robots.txt': (c) => { c.type = 'text/plain; charset=utf-8'; return `User-agent: *\nDisallow: /admin\nDisallow: /account\nDisallow: /search\nDisallow: /reset\nSitemap: ${c.site}/sitemap.xml\n`; },
+  '/robots.txt': (c) => { c.type = 'text/plain; charset=utf-8'; return `User-agent: *\nDisallow: /admin\nDisallow: /account\nDisallow: /search\nDisallow: /reset\nDisallow: /confirm\nSitemap: ${c.site}/sitemap.xml\n`; },
   '/sitemap.xml': (c) => { c.type = 'application/xml'; const u = ['/', '/community', '/jobs', '/market', '/stories', '/contact', '/rules', ...db.all('SELECT id FROM topics WHERE hidden=0 ORDER BY id DESC LIMIT 5000').map((t) => '/t/' + t.id), ...db.all("SELECT id FROM jobs WHERE status='live' AND expires>? LIMIT 5000", now()).map((t) => '/jobs/' + t.id), ...db.all("SELECT id FROM ads WHERE status='live' AND expires>? LIMIT 5000", now()).map((t) => '/market/' + t.id), ...db.all('SELECT id FROM stories LIMIT 5000').map((t) => '/stories/' + t.id)]; return `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${u.map((x) => `<url><loc>${c.site}${x}</loc></url>`).join('')}</urlset>`; },
   '/health': (c) => { db.get('SELECT 1'); c.type = 'text/plain'; return 'ok'; }
 };
 const unread = () => db.get('SELECT count(*) n FROM messages WHERE done=0').n;
+function confirmed(c, r) { db.run('UPDATE users SET verified=1 WHERE id=?', r.user_id); if (uid(c) === r.user_id) c.unconfirmed = false; return V.note(c, 'Your email is confirmed', 'Thank you! You can now post, comment, vote and sell.', [r.back, r.back === '/' ? 'Go to HowUDey' : 'Continue']); }
 function adminPage(c, msg, x = {}) {
   const n = (s, ...a) => db.get('SELECT count(*) n FROM ' + s, ...a).n, m = str(c.url.searchParams.get('m'), 100);
   const reports = db.all('SELECT kind,target,count(*) n FROM reports WHERE done=0 GROUP BY kind,target ORDER BY n DESC LIMIT 100').map((r) => { const x = db.get(`SELECT x.*,u.name uname,u.id uid FROM ${KIND[r.kind]} x JOIN users u ON u.id=x.user_id WHERE x.id=?`, r.target); return x && { ...r, uid: x.uid, name: x.uname, hidden: listed(r.kind) ? x.status !== 'live' : x.hidden, text: (x.title || x.body).slice(0, 300), link: r.kind === 'reply' ? `/stories/${x.story_id}#c${x.id}` : r.kind === 'comment' ? `/t/${x.topic_id}#c${x.id}` : r.kind === 'job' ? '/jobs/' + x.id : r.kind === 'ad' ? '/market/' + x.id : '/t/' + x.id }; }).filter(Boolean);
@@ -216,9 +236,10 @@ const POST = {
     const h = await hash(pw);
     if (email === adminMail || db.get('SELECT 1 FROM users WHERE email=?', email)) throw new Stop(422, 'That email already has an account. Sign in instead.');
     if (db.get('SELECT 1 FROM users WHERE name=?', name)) throw new Stop(422, 'Somebody has that name already. Choose another.');
-    signIn(c, db.run('INSERT INTO users(email,name,pass,created) VALUES(?,?,?,?)', email, name, h, now()).lastInsertRowid);
-    try { if (MAIL) { limit('welcome', 500, DAY); const w = V.welcome(c.site, name); sendMail({ to: email, ...w }).catch((e) => console.error('Welcome email was not sent:', e.message)); } } catch { /* joining still works when the daily email limit is reached */ }
-    go(c, local(f.next));
+    const u = { id: db.run('INSERT INTO users(email,name,pass,created,verified) VALUES(?,?,?,?,?)', email, name, h, now(), MAIL ? 0 : 1).lastInsertRowid, email, name };
+    signIn(c, u.id);
+    try { sendWelcome(c, u, local(f.next)); } catch (e) { if (!(e instanceof Stop)) throw e; /* too many emails today: the person can ask again later */ }
+    go(c, MAIL ? '/confirm?next=' + encodeURIComponent(local(f.next)) : local(f.next));
   }),
   '/login': (c, f) => again(c, (e) => V.auth(c, 'login', { email: f.email, next: local(f.next) }, e), async () => {
     const email = mail(f.email); limit('login:' + c.ip, 200, HOUR / 4); limit(`login:${email}:${c.ip}`, 10, HOUR / 4); limit('login:' + email, 100, HOUR / 4); // a stranger's wrong tries must not lock the real owner out
@@ -234,6 +255,20 @@ const POST = {
     const p = String(f.password || ''); try { strong(p, c.user.email); } catch (e) { c.status = 422; return me(c, { error: e.message }); }
     db.run('UPDATE users SET pass=? WHERE id=?', await hash(p), c.user.id); db.run('DELETE FROM sessions WHERE user_id=?', c.user.id); db.run('DELETE FROM resets WHERE user_id=?', c.user.id); signIn(c, c.user.id); return me(c, { msg: 'Password changed. Other devices are signed out.' });
   },
+  '/confirm': (c, f) => {
+    limit('confirm:' + c.ip, 60, HOUR);
+    const r = db.get('SELECT user_id,back FROM confirms WHERE token=? AND expires>?', sha(String(f.token || '')), now()); if (!r) { c.status = 422; return V.note(c, 'That link no longer works', 'It has expired, or a newer one was sent.', ['/confirm', 'Get a new link']); }
+    return confirmed(c, r);
+  },
+  '/confirm/send': (c, f) => { member(c); const back = local(f.next); if (!c.unconfirmed) return go(c, back); return again(c, (e) => V.confirm(c, { email: f.email, next: back }, e), () => {
+    const email = mail(f.email), u = c.user; limit('confirm:' + c.ip, 60, HOUR); limit('resend:' + u.id, 5, HOUR);
+    if (email !== u.email.toLowerCase()) {
+      if (email === adminMail || db.get('SELECT 1 FROM users WHERE email=?', email)) throw new Stop(422, 'That email already has an account.');
+      // Old links belong to the old address, so they must stop working.
+      db.tx(() => { db.run('DELETE FROM confirms WHERE user_id=?', u.id); db.run('DELETE FROM resets WHERE user_id=?', u.id); db.run('UPDATE users SET email=? WHERE id=? AND verified=0', email, u.id); }); u.email = email;
+    }
+    sendWelcome(c, u, back); return V.confirm(c, { email, next: back, sent: true });
+  }); },
   '/forgot': (c, f) => again(c, (e) => V.forgot(c, f, e), () => {
     if (!MAIL) throw new Stop(404, 'That page no dey.');
     const email = mail(f.email); limit('forgot:' + c.ip, 60, HOUR); limit('forgot:' + email, 3, HOUR); limit('forgot', 500, DAY);
@@ -246,7 +281,7 @@ const POST = {
     limit('reset:' + c.ip, 60, HOUR); const t = sha(String(f.token || '')), p = String(f.password || '');
     try { strong(p); } catch (e) { c.status = 422; return V.reset(c, str(f.token, 100), e.message); }
     const h = await hash(p), r = db.get('SELECT user_id FROM resets WHERE token=? AND expires>?', t, now()); if (!r) { c.status = 422; return V.note(c, 'That link no longer works', 'It has expired or was already used. Ask for a new one.', MAIL ? ['/forgot', 'Get a new link'] : ['/contact', 'Contact us']); }
-    db.tx(() => { db.run('UPDATE users SET pass=? WHERE id=?', h, r.user_id); db.run('DELETE FROM resets WHERE user_id=?', r.user_id); db.run('DELETE FROM sessions WHERE user_id=?', r.user_id); });
+    db.tx(() => { db.run('UPDATE users SET pass=?,verified=1 WHERE id=?', h, r.user_id); /* the link came by email, so the address is theirs */ db.run('DELETE FROM resets WHERE user_id=?', r.user_id); db.run('DELETE FROM sessions WHERE user_id=?', r.user_id); });
     const key = 'login:' + db.get('SELECT email FROM users WHERE id=?', r.user_id).email.toLowerCase(); hits.delete(key); hits.delete(`${key}:${c.ip}`);
     return V.note(c, 'Password saved', 'You can sign in with it now.', ['/login', 'Sign in']);
   },
@@ -257,26 +292,26 @@ const POST = {
     erase(c.user);
     cookie(c, 'hud_s', '', 0); c.user = null; return V.note(c, 'Account deleted', 'Go well. You can come back any time.', ['/', 'Go home']);
   },
-  '/new': (c, f) => { member(c); return again(c, (e) => V.newTopic(c, f, e), () => {
+  '/new': (c, f) => { full(c); return again(c, (e) => V.newTopic(c, f, e), () => {
     const title = need(f.title, 8, 120, 'The topic').replace(/\n/g, ' '), body = need(f.body, 2, 5000, 'The text'), cat = pick(f.cat, Object.keys(V.CATS), 'topic area');
     const o = [...new Set(str(f.poll, 400).split('\n').map((x) => x.trim()).filter(Boolean))]; if (o.length && (o.length < 2 || o.length > 4 || o.some((x) => x.length > 60))) throw new Stop(422, 'A quick vote needs 2 to 4 different answers, each under 60 characters.');
     noLinks(c, title, body, ...o); limit('topic:' + c.user.id, 8, HOUR);
     go(c, '/t/' + db.run('INSERT INTO topics(user_id,cat,title,body,poll,created) VALUES(?,?,?,?,?,?)', c.user.id, cat, title, body, o.length ? JSON.stringify(o) : null, now()).lastInsertRowid);
   }); },
-  '/comment': (c, f) => { member(c); const i = id(f.id); return again(c, (e) => topicPage(c, i, e, f.body), () => {
+  '/comment': (c, f) => { full(c); const i = id(f.id); return again(c, (e) => topicPage(c, i, e, f.body), () => {
     const t = db.get('SELECT hidden FROM topics WHERE id=?', i); if (!t || t.hidden) throw new Stop(404, 'That gist no dey again.');
     const body = need(f.body, 2, 2000, 'Your comment'); noLinks(c, body); limit('comment:' + c.user.id, 40, HOUR);
     go(c, `/t/${i}#c${db.run('INSERT INTO comments(topic_id,user_id,body,created) VALUES(?,?,?,?)', i, c.user.id, body, now()).lastInsertRowid}`);
   }); },
-  '/story-comment': (c, f) => { member(c); const i = id(f.id); return again(c, (e) => storyPage(c, i, e, f.body), () => {
+  '/story-comment': (c, f) => { full(c); const i = id(f.id); return again(c, (e) => storyPage(c, i, e, f.body), () => {
     if (!db.get('SELECT 1 FROM stories WHERE id=?', i)) throw new Stop(404, 'That story no dey again.');
     const body = need(f.body, 2, 2000, 'Your comment'); noLinks(c, body); limit('comment:' + c.user.id, 40, HOUR);
     go(c, `/stories/${i}#c${db.run('INSERT INTO story_comments(story_id,user_id,body,created) VALUES(?,?,?,?)', i, c.user.id, body, now()).lastInsertRowid}`);
   }); },
-  '/vote': (c, f) => { member(c); const [k, i, x] = target(f, ['topic', 'comment', 'reply']); visible(c, k, x); limit('vote:' + c.user.id, 300, HOUR); if (!db.run('DELETE FROM votes WHERE kind=? AND target=? AND user_id=?', k, i, c.user.id).changes) db.run('INSERT INTO votes VALUES(?,?,?)', k, i, c.user.id); go(c, local(f.back)); },
-  '/poll': (c, f) => { member(c); const i = id(f.id), t = db.get('SELECT poll,hidden FROM topics WHERE id=?', i), o = Number(f.opt); if (!t || t.hidden || !t.poll || !/^\d$/.test(f.opt) || o >= JSON.parse(t.poll).length) throw new Stop(404, 'That vote no dey.'); db.run('INSERT INTO pollvotes VALUES(?,?,?) ON CONFLICT DO UPDATE SET opt=excluded.opt', i, c.user.id, o); go(c, '/t/' + i); },
+  '/vote': (c, f) => { full(c); const [k, i, x] = target(f, ['topic', 'comment', 'reply']); visible(c, k, x); limit('vote:' + c.user.id, 300, HOUR); if (!db.run('DELETE FROM votes WHERE kind=? AND target=? AND user_id=?', k, i, c.user.id).changes) db.run('INSERT INTO votes VALUES(?,?,?)', k, i, c.user.id); go(c, local(f.back)); },
+  '/poll': (c, f) => { full(c); const i = id(f.id), t = db.get('SELECT poll,hidden FROM topics WHERE id=?', i), o = Number(f.opt); if (!t || t.hidden || !t.poll || !/^\d$/.test(f.opt) || o >= JSON.parse(t.poll).length) throw new Stop(404, 'That vote no dey.'); db.run('INSERT INTO pollvotes VALUES(?,?,?) ON CONFLICT DO UPDATE SET opt=excluded.opt', i, c.user.id, o); go(c, '/t/' + i); },
   '/report': (c, f) => {
-    member(c); const [k, i, x] = target(f, Object.keys(KIND)); visible(c, k, x); limit('report:' + c.user.id, 30, HOUR);
+    full(c); const [k, i, x] = target(f, Object.keys(KIND)); visible(c, k, x); limit('report:' + c.user.id, 30, HOUR);
     db.run('INSERT OR IGNORE INTO reports(kind,target,user_id,created) VALUES(?,?,?,?)', k, i, c.user.id, now());
     // Only accounts older than a day can hide a post, so nobody can do it with five fresh accounts. The admin sees every report at once.
     if (db.get("SELECT role FROM users WHERE id=?", x.user_id)?.role !== 'admin' && db.get('SELECT count(*) n FROM reports r JOIN users u ON u.id=r.user_id WHERE r.kind=? AND r.target=? AND r.done=0 AND u.created<?', k, i, now() - DAY).n >= 5) db.run(listed(k) ? `UPDATE ${KIND[k]} SET status='pending' WHERE id=?` : `UPDATE ${KIND[k]} SET hidden=1 WHERE id=?`, i);
@@ -284,14 +319,14 @@ const POST = {
   },
   '/delete': (c, f) => { member(c); const [k, i, x] = target(f, Object.keys(KIND)); if (x.user_id !== c.user.id && c.user.role !== 'admin') throw new Stop(403, 'That one no be your own.'); drop(k, i); go(c, k === 'comment' ? '/t/' + x.topic_id : k === 'reply' ? '/stories/' + x.story_id : k === 'job' ? '/jobs' : k === 'ad' ? '/market' : '/community'); },
   '/save': (c, f) => { member(c); const i = id(f.id), j = db.get('SELECT status FROM jobs WHERE id=?', i); if (!j || j.status !== 'live') throw new Stop(404, 'That job no dey again.'); if (!db.run('DELETE FROM saves WHERE user_id=? AND job_id=?', c.user.id, i).changes) db.run('INSERT INTO saves VALUES(?,?)', c.user.id, i); go(c, '/jobs/' + i); },
-  '/jobs/new': (c, f) => { member(c); return again(c, (e) => V.newJob(c, f, e), () => {
+  '/jobs/new': (c, f) => { full(c); return again(c, (e) => V.newJob(c, f, e), () => {
     const v = [need(f.title, 3, 90, 'Job title'), need(f.company, 2, 90, 'Employer'), pick(f.place, V.PLACES, 'location'), pick(f.type, V.TYPES, 'type'), need(f.pay, 2, 60, 'Pay'), need(f.about, 20, 4000, 'The description'), need(f.need, 5, 3000, 'What they need')];
     let a = str(f.apply, 300); if (/^https?:\/\//i.test(a)) { if (c.user.role !== 'admin') throw new Stop(422, 'Use an email address for applications. Web links are not allowed.'); try { a = new URL(a).href; } catch { throw new Stop(422, 'Check the application link.'); } } else a = mail(a);
     noLinks(c, ...v); limit('job:' + c.user.id, 10, DAY);
     db.run('INSERT INTO jobs(user_id,title,company,place,type,pay,about,need,apply,created) VALUES(?,?,?,?,?,?,?,?,?,?)', c.user.id, ...v, a, now());
     return V.note(c, 'Job received', 'We will check it before it goes up. You can follow its status on your account page.', ['/account', 'Open my account']);
   }); },
-  '/market/new': (c, f) => { member(c); return again(c, (e) => V.newAd(c, f, e), () => {
+  '/market/new': (c, f) => { full(c); return again(c, (e) => V.newAd(c, f, e), () => {
     const v = [need(f.title, 3, 80, 'The title').replace(/\n/g, ' '), pick(f.cat, Object.keys(V.ADCATS), 'category'), need(f.price, 1, 40, 'Price').replace(/\n/g, ' '), pick(f.place, V.ADPLACES, 'location'), need(f.about, 15, 3000, 'The description'), phone(f.phone)];
     if (f.ok !== '1') throw new Stop(422, 'Please confirm that your ad follows the selling rules.');
     if (db.get("SELECT count(*) n FROM ads WHERE user_id=? AND status IN ('live','pending') AND (expires IS NULL OR expires>?)", c.user.id, now()).n >= 20) throw new Stop(422, 'You have 20 open ads. Delete one or mark one as sold first.');
@@ -345,6 +380,7 @@ const POST = {
       const u = db.get('SELECT * FROM users WHERE id=?', i); if (!u || u.role === 'admin') throw new Stop(422, 'You cannot do that to this account.');
       if (f.action === 'ban') { db.run('UPDATE users SET banned=1 WHERE id=?', i); db.run('DELETE FROM sessions WHERE user_id=?', i); for (const t of ['jobs', 'ads']) db.run(`UPDATE ${t} SET status='rejected' WHERE user_id=? AND status IN ('live','pending')`, i); return done(u.name + ' is suspended. Their jobs and ads are off the site.'); }
       if (f.action === 'erase' && u.email) { erase(u, f.posts === '1'); return done(u.name + (f.posts === '1' ? ' and all their posts are deleted.' : ' is deleted. Their posts now show "Former member".')); }
+      if (f.action === 'verify') { db.run('UPDATE users SET verified=1 WHERE id=?', i); return done(u.name + ' is confirmed.'); }
       if (f.action === 'unban') { db.run('UPDATE users SET banned=0 WHERE id=?', i); return done(u.name + ' is restored.'); }
       if (f.action === 'reset' && u.email) { const t = token(); db.run('DELETE FROM resets WHERE user_id=?', i); db.run('INSERT INTO resets VALUES(?,?,?)', sha(t), i, now() + DAY); return done(`Send this link only to ${u.email}. It works once, for 24 hours: ${c.site}/reset?t=${t}`); }
     }
@@ -399,6 +435,7 @@ async function handle(req, res) {
     for (const p of (req.headers.cookie || '').split(';')) { const i = p.indexOf('='); if (i > 0) c.cookies[p.slice(0, i).trim()] = p.slice(i + 1).trim(); }
     if (c.cookies.hud_s) c.user = db.get('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>? AND u.banned=0', sha(c.cookies.hud_s), now()) || null;
     if (c.user?.role === 'admin') c.unread = unread();
+    c.unconfirmed = !!MAIL && !!c.user && !c.user.verified && c.user.role !== 'admin';
     if (c.method === 'GET') out = await (Object.hasOwn(GET, c.path) ? GET[c.path](c) : dynamic(c));
     else if (c.method === 'POST') {
       let from; try { from = new URL(req.headers.origin).host; } catch { /* none */ }
@@ -408,7 +445,7 @@ async function handle(req, res) {
     } else throw new Stop(405, 'Not allowed.');
   } catch (e) {
     if (!(e instanceof Stop)) { console.error(new Date().toISOString(), req.method, c.path, e); e = new Stop(500, 'Something spoil for our side. Try again soon.'); }
-    if (e.code === 401) c.redirect = '/login?next=' + encodeURIComponent(e.next);
+    if (e.code === 401) c.redirect = e.to || '/login?next=' + encodeURIComponent(e.next);
     else { c.status = e.code; c.type = 'text/html; charset=utf-8'; c.file = null; out = V.note(c, e.code === 404 ? 'We no see am' : 'Wahala small', e.message, ['/', 'Go home']); }
   }
   const h = { ...HEAD, 'Cache-Control': (c.status === 200 && c.cache) || 'no-store', 'Content-Type': c.type }; if (c.set.length) h['Set-Cookie'] = c.set; if (c.file) h['Content-Disposition'] = `attachment; filename="${c.file}"`;
@@ -420,7 +457,9 @@ function tidy() {
   // Ads that ended two months ago are removed with their photos.
   for (const a of db.all("SELECT id FROM ads WHERE (status IN ('live','sold') AND expires<?) OR (status='rejected' AND created<?)", now() - 60 * DAY, now() - 120 * DAY)) drop('ad', a.id);
   db.run('DELETE FROM messages WHERE created<?', now() - 365 * DAY);
-  const t = now(); db.run('DELETE FROM sessions WHERE expires<?', t); db.run('DELETE FROM resets WHERE expires<?', t);
+  const t = now(); db.run('DELETE FROM sessions WHERE expires<?', t); db.run('DELETE FROM resets WHERE expires<?', t); db.run('DELETE FROM confirms WHERE expires<?', t);
+  // Accounts that were never confirmed are removed after 30 days. They could not post, so nothing else goes.
+  if (MAIL) for (const u of db.all("SELECT * FROM users WHERE verified=0 AND email IS NOT NULL AND role!='admin' AND created<? LIMIT 200", t - 30 * DAY)) erase(u);
   db.run("UPDATE moods SET visitor='x'||lower(hex(randomblob(16))) WHERE day<? AND visitor NOT LIKE 'x%'", lagosDay());
   for (const [k, h] of hits) if (h.until < t) hits.delete(k);
 }
@@ -428,7 +467,7 @@ async function start() {
   if (adminMail && E.ADMIN_PASSWORD) {
     if (E.ADMIN_PASSWORD.length < 12) throw new Error('ADMIN_PASSWORD must have 12 characters or more.');
     const u = db.get('SELECT * FROM users WHERE email=?', adminMail);
-    if (!u) db.run("INSERT INTO users(email,name,pass,role,created) VALUES(?,'HowUDey team',?,'admin',?)", adminMail, await hash(E.ADMIN_PASSWORD), now());
+    if (!u) db.run("INSERT INTO users(email,name,pass,role,created,verified) VALUES(?,'HowUDey team',?,'admin',?,1)", adminMail, await hash(E.ADMIN_PASSWORD), now());
   } else if (!db.get("SELECT 1 FROM users WHERE role='admin'")) console.warn('No admin yet. Set ADMIN_EMAIL and ADMIN_PASSWORD, then restart.');
   const boss = db.get("SELECT id FROM users WHERE role='admin'");
   if (boss && !db.get('SELECT 1 FROM topics') && db.raw.prepare('PRAGMA user_version').get().user_version === 0) { for (const [cat, t, b, p] of require('./lib/starters')) db.run('INSERT INTO topics(user_id,cat,title,body,poll,created) VALUES(?,?,?,?,?,?)', boss.id, cat, t, b, p ? JSON.stringify(p) : null, now()); db.raw.exec('PRAGMA user_version=1'); }

@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, email TEXT UNIQUE COLLA
   pass TEXT, role TEXT NOT NULL DEFAULT 'member', banned INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS resets(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS confirms(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, back TEXT NOT NULL, expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS topics(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), cat TEXT NOT NULL, title TEXT NOT NULL,
   body TEXT NOT NULL, poll TEXT, hidden INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS topics_cat ON topics(cat, created);
@@ -38,6 +39,8 @@ CREATE TABLE IF NOT EXISTS subscribers(email TEXT PRIMARY KEY COLLATE NOCASE, to
 `);
   // Added later: remembers when a story was changed.
   if (!raw.prepare('PRAGMA table_info(stories)').all().some((c) => c.name === 'edited')) raw.exec('ALTER TABLE stories ADD COLUMN edited INTEGER');
+  // Added later: email confirmation. Everybody who joined before it counts as confirmed.
+  if (!raw.prepare('PRAGMA table_info(users)').all().some((c) => c.name === 'verified')) raw.exec('BEGIN; ALTER TABLE users ADD COLUMN verified INTEGER NOT NULL DEFAULT 0; UPDATE users SET verified=1; COMMIT');
   const cache = new Map();
   const prep = (sql) => { let s = cache.get(sql); if (!s) cache.set(sql, (s = raw.prepare(sql))); return s; };
   return {
