@@ -35,12 +35,20 @@ CREATE TABLE IF NOT EXISTS story_comments(id INTEGER PRIMARY KEY, story_id INTEG
   user_id INTEGER NOT NULL REFERENCES users(id), body TEXT NOT NULL, hidden INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS story_comments_story ON story_comments(story_id);
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, user_id INTEGER, name TEXT NOT NULL, email TEXT NOT NULL, topic TEXT NOT NULL, body TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS notices(user_id INTEGER NOT NULL, kind TEXT NOT NULL, target INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(user_id, kind, target)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS letters(id INTEGER PRIMARY KEY, subject TEXT NOT NULL, body TEXT NOT NULL, stories INTEGER NOT NULL, status TEXT NOT NULL, total INTEGER NOT NULL, sent INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, error TEXT, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS letter_to(letter INTEGER NOT NULL REFERENCES letters(id) ON DELETE CASCADE, email TEXT NOT NULL, token TEXT NOT NULL, state INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(letter, token)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS visit_days(day TEXT PRIMARY KEY, salt TEXT, views INTEGER NOT NULL DEFAULT 0, visitors INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS visit_people(day TEXT NOT NULL, who TEXT NOT NULL, PRIMARY KEY(day, who)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS visit_pages(day TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(day, kind, name)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS subscribers(email TEXT PRIMARY KEY COLLATE NOCASE, token TEXT NOT NULL UNIQUE, created INTEGER NOT NULL);
 `);
   // Added later: remembers when a story was changed.
   if (!raw.prepare('PRAGMA table_info(stories)').all().some((c) => c.name === 'edited')) raw.exec('ALTER TABLE stories ADD COLUMN edited INTEGER');
   // Added later: email confirmation. Everybody who joined before it counts as confirmed.
   if (!raw.prepare('PRAGMA table_info(users)').all().some((c) => c.name === 'verified')) raw.exec('BEGIN; ALTER TABLE users ADD COLUMN verified INTEGER NOT NULL DEFAULT 0; UPDATE users SET verified=1; COMMIT');
+  // Added later: reply emails can be turned off, and newsletter addresses are confirmed. People already on the list stay on it.
+  if (!raw.prepare('PRAGMA table_info(users)').all().some((c) => c.name === 'notify')) raw.exec('BEGIN; ALTER TABLE users ADD COLUMN notify INTEGER NOT NULL DEFAULT 1; ALTER TABLE users ADD COLUMN nkey TEXT; ALTER TABLE subscribers ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0; UPDATE subscribers SET confirmed=1; COMMIT');
   const cache = new Map();
   const prep = (sql) => { let s = cache.get(sql); if (!s) cache.set(sql, (s = raw.prepare(sql))); return s; };
   return {

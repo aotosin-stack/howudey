@@ -75,13 +75,13 @@ function adList({ q = '', cat = '', place = '', n = 20, p = 1 }) {
 // Email through the Howudey mailbox. It is on only when MAIL_PASSWORD is set.
 const MAIL = E.MAIL_PASSWORD ? { user: str(E.MAIL_USER, 200) || 'hello@' + new URL(E.SITE_URL || 'https://howudey.com').hostname, pass: E.MAIL_PASSWORD, host: E.MAIL_HOST || 'smtp.forpsi.com', port: Number(E.MAIL_PORT) || 465 } : null;
 const b64 = (t) => Buffer.from(t).toString('base64');
-function sendMail({ to, copy, subject, text, page, replyTo }) {
+function sendMail({ to, copy, subject, text, page, replyTo, leave }) {
   return new Promise((ok, no) => {
     const word = (t) => [...t.match(/[^]{1,12}/gu)].map((x) => `=?UTF-8?B?${b64(x)}?=`).join('\r\n ');
     const pack = (t) => b64(t.replace(/\r?\n/g, '\r\n')).replace(/.{76}/g, '$&\r\n'), mark = 'hud' + token(), part = (type, t) => `Content-Type: ${type}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${pack(t)}`;
     // Designed emails carry a plain text copy too, for simple mail apps.
     const body = page ? `Content-Type: multipart/alternative; boundary="${mark}"\r\n\r\n--${mark}\r\n${part('text/plain', text)}\r\n--${mark}\r\n${part('text/html', page)}\r\n--${mark}--` : part('text/plain', text);
-    const head = [`From: HowUDey <${MAIL.user}>`, `To: <${to}>`, replyTo && `Reply-To: <${replyTo}>`, `Subject: ${word(subject)}`, `Date: ${new Date().toUTCString().replace('GMT', '+0000')}`, `Message-ID: <${token()}@${MAIL.user.split('@')[1]}>`, 'MIME-Version: 1.0'].filter(Boolean).join('\r\n');
+    const head = [`From: HowUDey <${MAIL.user}>`, `To: <${to}>`, replyTo && `Reply-To: <${replyTo}>`, leave && `List-Unsubscribe: <${leave}>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click`, `Subject: ${word(subject)}`, `Date: ${new Date().toUTCString().replace('GMT', '+0000')}`, `Message-ID: <${token()}@${MAIL.user.split('@')[1]}>`, 'MIME-Version: 1.0'].filter(Boolean).join('\r\n');
     const steps = [[220, 'EHLO ' + MAIL.user.split('@')[1]], [250, 'AUTH PLAIN ' + b64(`\0${MAIL.user}\0${MAIL.pass}`)], [235, `MAIL FROM:<${MAIL.user}>`], [250, `RCPT TO:<${to}>`], ...(copy ? [[250, `RCPT TO:<${copy}>`]] : []), [250, 'DATA'], [354, head + '\r\n' + body + '\r\n.'], [250, 'QUIT']];
     let i = 0, buf = '', over = false; const s = tls.connect({ host: MAIL.host, port: MAIL.port, servername: MAIL.host });
     const end = (e) => { if (over) return; over = true; clearTimeout(timer); if (e) { s.destroy(); no(e); } else { s.end(); ok(); } };
@@ -90,12 +90,78 @@ function sendMail({ to, copy, subject, text, page, replyTo }) {
     s.on('data', (d) => {
       buf += d; const m = /^(\d{3}) .*\r?\n/m.exec(buf); if (!m || over) return;
       const said = buf.slice(0, 300).trim(); buf = '';
-      if (Number(m[1]) !== steps[i][0]) return end(new Error(m[1] === '535' ? 'The mailbox password is not correct. Check MAIL_PASSWORD in Render.' : 'The mail server said: ' + said));
+      if (Number(m[1]) !== steps[i][0]) return end(Object.assign(new Error(m[1] === '535' ? 'The mailbox password is not correct. Check MAIL_PASSWORD in Render.' : 'The mail server said: ' + said), { badAddress: i === 4 && m[1][0] === '5' })); // step 4 answers RCPT TO
       s.write(steps[i][1] + '\r\n'); if (++i === steps.length) end();
     });
   });
 }
 const sending = new Set();
+// Emails that can wait a moment go out one after the other.
+const queue = []; let busy = false;
+function later(m) { if (!MAIL || queue.length > 500) return; queue.push(m); if (!busy) next(); }
+async function next() { busy = true; for (let m; (m = queue.shift());) { try { await sendMail(m); } catch (e) { console.error('Email was not sent:', e.message); } } busy = false; }
+const mailKey = (id) => { const u = db.get('SELECT nkey FROM users WHERE id=?', id); if (u.nkey) return u.nkey; const k = token(); db.run('UPDATE users SET nkey=? WHERE id=?', k, id); return k; };
+// Tells the author and the people who commented before. At most one email a day for each discussion, and five a day for each person.
+function tellPeople(c, kind, target, title, url, body, author) {
+  if (!MAIL) return;
+  const t = kind === 'topic' ? 'comments WHERE topic_id' : 'story_comments WHERE story_id', ids = new Set(db.all(`SELECT user_id,max(id) m FROM ${t}=? AND hidden=0 GROUP BY user_id ORDER BY m DESC LIMIT 20`, target).map((x) => x.user_id)); if (author) ids.add(author); ids.delete(c.user.id);
+  for (const id of ids) {
+    const u = db.get('SELECT * FROM users WHERE id=? AND verified=1 AND banned=0 AND notify=1 AND email IS NOT NULL', id); if (!u) continue;
+    if (db.get('SELECT 1 FROM notices WHERE user_id=? AND kind=? AND target=? AND at>?', id, kind, target, now() - DAY) || db.get('SELECT count(*) n FROM notices WHERE user_id=? AND at>?', id, now() - DAY).n >= 5) continue;
+    try { limit('notify', 1000, DAY); } catch { return; }
+    db.run('INSERT INTO notices VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET at=excluded.at', id, kind, target, now());
+    later({ to: u.email, leave: `${c.site}/quiet/${mailKey(id)}`, ...V.replyMail(c.site, { name: u.name, from: c.user.name, title, url: c.site + url, body, own: id === author, stop: `${c.site}/quiet/${mailKey(id)}` }) });
+  }
+}
+// The newsletter goes out slowly, one person at a time, and carries on after a restart.
+const GAP = Number(E.MAIL_GAP) || 6000; let pumping = null, inflight = null, stopping = false;
+const siteUrl = () => (E.SITE_URL || (OWN ? OWN.origin : 'http://localhost:' + (E.PORT || 3000))).replace(/\/+$/, '');
+const newest = () => db.all('SELECT * FROM stories ORDER BY id DESC LIMIT 3');
+function letterMail(l, tok) { const leave = `${siteUrl()}/unsubscribe/${tok}`; return { ...V.letterMail(siteUrl(), l, l.stories ? newest() : [], leave), leave }; }
+function pump(wait = GAP) {
+  if (pumping || !MAIL || stopping) return;
+  pumping = setTimeout(() => { inflight = one().catch((e) => { console.error('Newsletter:', e); return GAP; }).then((again) => { inflight = pumping = null; if (again) pump(again); }); }, wait); pumping.unref();
+}
+async function one() {
+    let again = 0;
+    const l = db.get("SELECT * FROM letters WHERE status='sending' ORDER BY id LIMIT 1"), r = l && db.get('SELECT * FROM letter_to WHERE letter=? AND state=0 LIMIT 1', l.id);
+    if (l && !r) { db.run("UPDATE letters SET status='done',error=NULL WHERE id=?", l.id); db.run('DELETE FROM letter_to WHERE letter=?', l.id); again = GAP; }
+    else if (r) {
+      // Marked first, so a restart in the middle never sends the same person two copies.
+      db.run('UPDATE letter_to SET state=1 WHERE letter=? AND token=?', l.id, r.token); again = GAP;
+      try { await sendMail({ to: r.email, ...letterMail(l, r.token) }); db.run('UPDATE letters SET sent=sent+1,error=NULL WHERE id=?', l.id); }
+      catch (e) {
+        if (e.badAddress) db.run('UPDATE letters SET failed=failed+1 WHERE id=?', l.id);
+        else { db.run('UPDATE letter_to SET state=0 WHERE letter=? AND token=?', l.id, r.token); db.run('UPDATE letters SET error=? WHERE id=?', e.message.slice(0, 300), l.id); again = Math.max(GAP, E.MAIL_GAP ? 0 : 15 * 60e3); }
+        console.error('Newsletter:', e.message);
+      }
+    }
+    return again;
+}
+// Visitor numbers. No cookie and no address is kept: a visitor is a code made from today's secret, and both are thrown away the next day.
+const seen = { views: 0, people: new Set(), names: new Map() }; let salt = null;
+const BOT = /bot|crawl|spider|slurp|preview|facebookexternalhit|whatsapp|telegram|curl|wget|python|java\/|headless|lighthouse|monitor|uptime|render\/|^$/i;
+const FROM = [[/whatsapp/, 'WhatsApp'], [/facebook|fb\.|messenger/, 'Facebook'], [/instagram/, 'Instagram'], [/^t\.co$|twitter|(^|\.)x\.com$/, 'X'], [/telegram|^t\.me$/, 'Telegram'], [/linkedin|lnkd/, 'LinkedIn'], [/tiktok/, 'TikTok'], [/^mail\.|outlook/, 'Email'], [/google|bing|duckduckgo|yahoo|yandex|ecosia/, 'Search engines']];
+function today() { const d = lagosDay(); if (salt?.day !== d) { flush(); db.run('INSERT OR IGNORE INTO visit_days(day,salt) VALUES(?,?)', d, token()); salt = { day: d, key: db.get('SELECT salt FROM visit_days WHERE day=?', d).salt }; } return salt; }
+function countVisit(c, req, host) {
+  if (req.method !== 'GET' || c.status !== 200 || c.redirect || !c.type.startsWith('text/html') || c.user?.role === 'admin' || /^\/(admin|confirm|reset|forgot|unsubscribe|quiet|subscribed|account)/.test(c.path)) return;
+  const ua = String(req.headers['user-agent'] || ''); if (BOT.test(ua) || /prefetch|prerender/i.test(String(req.headers['sec-purpose'] || req.headers.purpose || ''))) return;
+  const add = (k) => seen.names.set(k, (seen.names.get(k) || 0) + 1), k = today().key; let from = ''; try { from = new URL(req.headers.referer).host.toLowerCase(); } catch { /* none */ }
+  seen.views++; seen.people.add(sha(k + c.ip + ua).slice(0, 20)); add('page ' + c.path);
+  if (from !== host) add('from ' + (c.url.searchParams.get('via') === 'wa' ? 'WhatsApp' : c.url.searchParams.get('via') === 'mail' ? 'HowUDey emails' : !from ? 'Direct or unknown' : (FROM.find(([r]) => r.test(from)) || [0, 'Other websites'])[1]));
+}
+function flush() {
+  if (!salt || !seen.views) return; const d = salt.day;
+  db.tx(() => { db.run('UPDATE visit_days SET views=views+? WHERE day=?', seen.views, d); for (const w of seen.people) db.run('INSERT OR IGNORE INTO visit_people VALUES(?,?)', d, w); for (const [k, n] of seen.names) { const i = k.indexOf(' '); db.run('INSERT INTO visit_pages VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET n=n+excluded.n', d, k.slice(0, i), k.slice(i + 1), n); } });
+  seen.views = 0; seen.people.clear(); seen.names.clear();
+}
+function visitorsPage(c) {
+  flush(); const t = lagosDay(), days = []; for (let i = 0; i < 30; i++) { const d = lagosDay(now() - i * DAY), r = db.get('SELECT * FROM visit_days WHERE day=?', d); days.push({ day: d, views: r?.views || 0, visitors: d === t ? db.get('SELECT count(*) n FROM visit_people WHERE day=?', d).n : r?.visitors || 0 }); }
+  const top = (kind) => db.all('SELECT name,sum(n) n FROM visit_pages WHERE kind=? AND day>=? GROUP BY name ORDER BY n DESC LIMIT 12', kind, days[6].day);
+  const title = (p) => { const m = /^\/(stories|t|jobs|market)\/(\d+)$/.exec(p); return m ? db.get(`SELECT title FROM ${{ stories: 'stories', t: 'topics', jobs: 'jobs', market: 'ads' }[m[1]]} WHERE id=?`, Number(m[2]))?.title || p : { '/': 'Home page', '/stories': 'Wetin Dey Trend', '/community': 'Community', '/jobs': 'Jobs Dey', '/market': 'Buy & Sell', '/join': 'Join free', '/login': 'Sign in' }[p] || p; };
+  return V.visitors(c, { days, pages: top('page').map((x) => ({ ...x, title: title(x.name) })), from: top('from') });
+}
+const letterPage = (c, x = {}) => V.letter(c, { v: {}, ...x, on: !!MAIL, people: db.get('SELECT count(*) n FROM subscribers WHERE confirmed=1').n, waiting: db.get('SELECT count(*) n FROM subscribers WHERE confirmed=0').n, letters: db.all('SELECT * FROM letters ORDER BY id DESC LIMIT 20') });
 function moodData(c) {
   const day = lagosDay(), counts = V.MOODS.map(() => 0);
   for (const r of db.all('SELECT mood,count(*) n FROM moods WHERE day=? GROUP BY mood', day)) counts[r.mood] = r.n;
@@ -155,7 +221,7 @@ function erase(who, posts) {
   const u = who.id;
   if (posts) for (const k of ['topic', 'comment', 'reply']) for (const x of db.all(`SELECT id FROM ${KIND[k]} WHERE user_id=?`, who.id)) drop(k, x.id);
   for (const a of db.all('SELECT id FROM ads WHERE user_id=?', u)) drop('ad', a.id);
-  db.tx(() => { for (const j of db.all('SELECT id FROM jobs WHERE user_id=?', u)) db.run("DELETE FROM reports WHERE kind='job' AND target=?", j.id); for (const t of ['jobs', 'saves', 'votes', 'pollvotes', 'reports', 'sessions', 'resets', 'confirms', 'messages']) db.run(`DELETE FROM ${t} WHERE user_id=?`, u); db.run('DELETE FROM subscribers WHERE email=?', who.email); db.run("UPDATE users SET email=NULL,pass=NULL,name='Former member '||id WHERE id=?", u); });
+  db.tx(() => { for (const j of db.all('SELECT id FROM jobs WHERE user_id=?', u)) db.run("DELETE FROM reports WHERE kind='job' AND target=?", j.id); for (const t of ['jobs', 'saves', 'votes', 'pollvotes', 'reports', 'sessions', 'resets', 'confirms', 'notices', 'messages']) db.run(`DELETE FROM ${t} WHERE user_id=?`, u); db.run('DELETE FROM subscribers WHERE email=?', who.email); db.run('DELETE FROM letter_to WHERE email=?', who.email); db.run("UPDATE users SET email=NULL,pass=NULL,nkey=NULL,name='Former member '||id WHERE id=?", u); });
 }
 function topicPage(c, i, error, draft) {
   const t = db.get(`SELECT ${F} FROM topics t JOIN users u ON u.id=t.user_id WHERE t.id=?`, uid(c), i);
@@ -204,20 +270,23 @@ const GET = {
   '/contact': (c) => V.contactForm(c, c.user && c.user.role !== 'admin' ? { name: c.user.name, email: c.user.email } : {}),
   '/rules': V.rules, '/privacy': V.privacy, '/terms': V.terms,
   '/admin': (c) => { boss(c); return adminPage(c); },
+  '/admin/visitors': (c) => { boss(c); return visitorsPage(c); },
+  '/admin/letter': (c) => { boss(c); return letterPage(c, { v: { stories: '1' } }); },
   '/robots.txt': (c) => { c.type = 'text/plain; charset=utf-8'; return `User-agent: *\nDisallow: /admin\nDisallow: /account\nDisallow: /search\nDisallow: /reset\nDisallow: /confirm\nSitemap: ${c.site}/sitemap.xml\n`; },
   '/sitemap.xml': (c) => { c.type = 'application/xml'; const u = ['/', '/community', '/jobs', '/market', '/stories', '/contact', '/rules', ...db.all('SELECT id FROM topics WHERE hidden=0 ORDER BY id DESC LIMIT 5000').map((t) => '/t/' + t.id), ...db.all("SELECT id FROM jobs WHERE status='live' AND expires>? LIMIT 5000", now()).map((t) => '/jobs/' + t.id), ...db.all("SELECT id FROM ads WHERE status='live' AND expires>? LIMIT 5000", now()).map((t) => '/market/' + t.id), ...db.all('SELECT id FROM stories LIMIT 5000').map((t) => '/stories/' + t.id)]; return `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${u.map((x) => `<url><loc>${c.site}${x}</loc></url>`).join('')}</urlset>`; },
   '/health': (c) => { db.get('SELECT 1'); c.type = 'text/plain'; return 'ok'; }
 };
 const unread = () => db.get('SELECT count(*) n FROM messages WHERE done=0').n;
-function confirmed(c, r) { db.run('UPDATE users SET verified=1 WHERE id=?', r.user_id); if (uid(c) === r.user_id) c.unconfirmed = false; return V.note(c, 'Your email is confirmed', 'Thank you! You can now post, comment, vote and sell.', [r.back, r.back === '/' ? 'Go to HowUDey' : 'Continue']); }
+function confirmed(c, r) { db.run('UPDATE users SET verified=1 WHERE id=?', r.user_id); db.run('UPDATE subscribers SET confirmed=1 WHERE email=(SELECT email FROM users WHERE id=?)', r.user_id); if (uid(c) === r.user_id) c.unconfirmed = false; return V.note(c, 'Your email is confirmed', 'Thank you! You can now post, comment, vote and sell.', [r.back, r.back === '/' ? 'Go to HowUDey' : 'Continue']); }
 function adminPage(c, msg, x = {}) {
   const n = (s, ...a) => db.get('SELECT count(*) n FROM ' + s, ...a).n, m = str(c.url.searchParams.get('m'), 100);
   const reports = db.all('SELECT kind,target,count(*) n FROM reports WHERE done=0 GROUP BY kind,target ORDER BY n DESC LIMIT 100').map((r) => { const x = db.get(`SELECT x.*,u.name uname,u.id uid FROM ${KIND[r.kind]} x JOIN users u ON u.id=x.user_id WHERE x.id=?`, r.target); return x && { ...r, uid: x.uid, name: x.uname, hidden: listed(r.kind) ? x.status !== 'live' : x.hidden, text: (x.title || x.body).slice(0, 300), link: r.kind === 'reply' ? `/stories/${x.story_id}#c${x.id}` : r.kind === 'comment' ? `/t/${x.topic_id}#c${x.id}` : r.kind === 'job' ? '/jobs/' + x.id : r.kind === 'ad' ? '/market/' + x.id : '/t/' + x.id }; }).filter(Boolean);
-  return V.admin(c, { msg, m, ...x, mail: MAIL?.user, old: db.all('SELECT * FROM messages WHERE done=1 ORDER BY id DESC LIMIT 20'), messages: db.all('SELECT * FROM messages WHERE done=0 ORDER BY id DESC LIMIT 100'), members: m ? db.all(`SELECT * FROM users WHERE email IS NOT NULL AND ${has(['name', 'email'])} LIMIT 20`, m.toLowerCase(), m.toLowerCase()) : [], reports,
-    n: { users: n('users WHERE email IS NOT NULL'), topics: n('topics'), comments: n('comments') + n('story_comments'), jobs: n("jobs WHERE status='live' AND expires>?", now()), moods: n('moods WHERE day=?', lagosDay()), subs: n('subscribers') },
+  flush(); return V.admin(c, { msg, m, ...x, visitors: db.get('SELECT count(*) n FROM visit_people WHERE day=?', lagosDay()).n, mail: MAIL?.user, old: db.all('SELECT * FROM messages WHERE done=1 ORDER BY id DESC LIMIT 20'), messages: db.all('SELECT * FROM messages WHERE done=0 ORDER BY id DESC LIMIT 100'), members: m ? db.all(`SELECT * FROM users WHERE email IS NOT NULL AND ${has(['name', 'email'])} LIMIT 20`, m.toLowerCase(), m.toLowerCase()) : [], reports,
+    n: { users: n('users WHERE email IS NOT NULL'), topics: n('topics'), comments: n('comments') + n('story_comments'), jobs: n("jobs WHERE status='live' AND expires>?", now()), moods: n('moods WHERE day=?', lagosDay()), subs: n('subscribers WHERE confirmed=1') },
     pending: db.all("SELECT j.*,u.name,u.email FROM jobs j JOIN users u ON u.id=j.user_id WHERE status='pending' ORDER BY j.id LIMIT 100"), pendingAds: db.all("SELECT a.*,u.name,u.email FROM ads a JOIN users u ON u.id=a.user_id WHERE status='pending' ORDER BY a.id LIMIT 100"), stories: db.all('SELECT id,title FROM stories ORDER BY id DESC LIMIT 30') });
 }
 
+const leaveList = (t) => { db.run('DELETE FROM subscribers WHERE token=?', t); db.run('DELETE FROM letter_to WHERE token=? AND state=0', t); };
 const POST = {
   '/mood': (c, f) => {
     const m = Number(f.mood); if (!/^\d$/.test(f.mood) || !V.MOODS[m]) throw new Stop(422, 'Choose one mood.');
@@ -238,6 +307,7 @@ const POST = {
     if (db.get('SELECT 1 FROM users WHERE name=?', name)) throw new Stop(422, 'Somebody has that name already. Choose another.');
     const u = { id: db.run('INSERT INTO users(email,name,pass,created,verified) VALUES(?,?,?,?,?)', email, name, h, now(), MAIL ? 0 : 1).lastInsertRowid, email, name };
     signIn(c, u.id);
+    if (f.news === '1') { db.run('INSERT OR IGNORE INTO subscribers(email,token,created) VALUES(?,?,?)', email, token(), now()); if (!MAIL) db.run('UPDATE subscribers SET confirmed=1 WHERE email=?', email); }
     try { sendWelcome(c, u, local(f.next)); } catch (e) { if (!(e instanceof Stop)) throw e; /* too many emails today: the person can ask again later */ }
     go(c, MAIL ? '/confirm?next=' + encodeURIComponent(local(f.next)) : local(f.next));
   }),
@@ -265,7 +335,7 @@ const POST = {
     if (email !== u.email.toLowerCase()) {
       if (email === adminMail || db.get('SELECT 1 FROM users WHERE email=?', email)) throw new Stop(422, 'That email already has an account.');
       // Old links belong to the old address, so they must stop working.
-      db.tx(() => { db.run('DELETE FROM confirms WHERE user_id=?', u.id); db.run('DELETE FROM resets WHERE user_id=?', u.id); db.run('UPDATE users SET email=? WHERE id=? AND verified=0', email, u.id); }); u.email = email;
+      db.tx(() => { db.run('DELETE FROM confirms WHERE user_id=?', u.id); db.run('DELETE FROM resets WHERE user_id=?', u.id); db.run('UPDATE OR IGNORE subscribers SET email=? WHERE email=? AND confirmed=0', email, u.email); db.run('UPDATE users SET email=? WHERE id=? AND verified=0', email, u.id); }); u.email = email;
     }
     sendWelcome(c, u, back); return V.confirm(c, { email, next: back, sent: true });
   }); },
@@ -299,14 +369,16 @@ const POST = {
     go(c, '/t/' + db.run('INSERT INTO topics(user_id,cat,title,body,poll,created) VALUES(?,?,?,?,?,?)', c.user.id, cat, title, body, o.length ? JSON.stringify(o) : null, now()).lastInsertRowid);
   }); },
   '/comment': (c, f) => { full(c); const i = id(f.id); return again(c, (e) => topicPage(c, i, e, f.body), () => {
-    const t = db.get('SELECT hidden FROM topics WHERE id=?', i); if (!t || t.hidden) throw new Stop(404, 'That gist no dey again.');
+    const t = db.get('SELECT hidden,title,user_id FROM topics WHERE id=?', i); if (!t || t.hidden) throw new Stop(404, 'That gist no dey again.');
     const body = need(f.body, 2, 2000, 'Your comment'); noLinks(c, body); limit('comment:' + c.user.id, 40, HOUR);
-    go(c, `/t/${i}#c${db.run('INSERT INTO comments(topic_id,user_id,body,created) VALUES(?,?,?,?)', i, c.user.id, body, now()).lastInsertRowid}`);
+    const to = `/t/${i}#c${db.run('INSERT INTO comments(topic_id,user_id,body,created) VALUES(?,?,?,?)', i, c.user.id, body, now()).lastInsertRowid}`;
+    tellPeople(c, 'topic', i, t.title, to, body, t.user_id); go(c, to);
   }); },
   '/story-comment': (c, f) => { full(c); const i = id(f.id); return again(c, (e) => storyPage(c, i, e, f.body), () => {
-    if (!db.get('SELECT 1 FROM stories WHERE id=?', i)) throw new Stop(404, 'That story no dey again.');
+    const t = db.get('SELECT title FROM stories WHERE id=?', i); if (!t) throw new Stop(404, 'That story no dey again.');
     const body = need(f.body, 2, 2000, 'Your comment'); noLinks(c, body); limit('comment:' + c.user.id, 40, HOUR);
-    go(c, `/stories/${i}#c${db.run('INSERT INTO story_comments(story_id,user_id,body,created) VALUES(?,?,?,?)', i, c.user.id, body, now()).lastInsertRowid}`);
+    const to = `/stories/${i}#c${db.run('INSERT INTO story_comments(story_id,user_id,body,created) VALUES(?,?,?,?)', i, c.user.id, body, now()).lastInsertRowid}`;
+    tellPeople(c, 'story', i, t.title, to, body, 0); go(c, to);
   }); },
   '/vote': (c, f) => { full(c); const [k, i, x] = target(f, ['topic', 'comment', 'reply']); visible(c, k, x); limit('vote:' + c.user.id, 300, HOUR); if (!db.run('DELETE FROM votes WHERE kind=? AND target=? AND user_id=?', k, i, c.user.id).changes) db.run('INSERT INTO votes VALUES(?,?,?)', k, i, c.user.id); go(c, local(f.back)); },
   '/poll': (c, f) => { full(c); const i = id(f.id), t = db.get('SELECT poll,hidden FROM topics WHERE id=?', i), o = Number(f.opt); if (!t || t.hidden || !t.poll || !/^\d$/.test(f.opt) || o >= JSON.parse(t.poll).length) throw new Stop(404, 'That vote no dey.'); db.run('INSERT INTO pollvotes VALUES(?,?,?) ON CONFLICT DO UPDATE SET opt=excluded.opt', i, c.user.id, o); go(c, '/t/' + i); },
@@ -353,8 +425,19 @@ const POST = {
     if (tell) sendMail({ to: MAIL.user, replyTo: email, subject: 'New message on HowUDey', text: `From: ${name} (${email})\nAbout: ${V.CONTACT[topic]}\n\n${body}\n\nReply to this email, or open ${c.site}/admin#messages` }).catch((e) => console.error('Contact notice was not emailed:', e.message));
     return thanks();
   }),
-  '/subscribe': (c, f) => { limit('sub:' + c.ip, 100, HOUR); db.run('INSERT OR IGNORE INTO subscribers VALUES(?,?,?)', mail(f.email), token(), now()); go(c, '/?sub=1#news'); },
-  '/unsubscribe': (c, f) => { db.run('DELETE FROM subscribers WHERE token=?', String(f.t || '')); return V.note(c, 'You are off the list', 'We will not email you again.', ['/', 'Go home']); },
+  '/subscribe': (c, f) => {
+    limit('sub:' + c.ip, 100, HOUR); const email = mail(f.email), known = !MAIL || (c.user && !c.unconfirmed && c.user.email.toLowerCase() === email);
+    db.run('INSERT OR IGNORE INTO subscribers(email,token,created) VALUES(?,?,?)', email, token(), now());
+    if (known) { db.run('UPDATE subscribers SET confirmed=1 WHERE email=?', email); return go(c, '/?sub=1#news'); }
+    // Nobody can put somebody else on the list: the address is confirmed by email. The answer is the same for every address.
+    const s = db.get('SELECT * FROM subscribers WHERE email=?', email);
+    if (!s.confirmed) { try { limit('subs', 500, DAY); limit('sub:' + email, 3, HOUR); later({ to: email, ...V.joinListMail(c.site, `${c.site}/subscribed/${s.token}`) }); } catch (e) { if (!(e instanceof Stop)) throw e; } }
+    go(c, '/?sub=2#news');
+  },
+  '/subscribed': (c, f) => { if (!db.run('UPDATE subscribers SET confirmed=1 WHERE token=?', String(f.t || '')).changes) throw new Stop(404, 'That link no longer works. Please subscribe again.'); return V.note(c, 'You are on the list', 'Thank you! The next HowUDey update will come to your inbox.', ['/', 'Go to HowUDey']); },
+  '/quiet': (c, f) => { db.run('UPDATE users SET notify=0 WHERE nkey=?', String(f.t || '')); return V.note(c, 'Reply emails are off', 'You can turn them on again on your account page.', ['/', 'Go home']); },
+  '/account/notify': (c, f) => { member(c); db.run('UPDATE users SET notify=? WHERE id=?', f.on === '1' ? 1 : 0, c.user.id); c.user.notify = f.on === '1' ? 1 : 0; return me(c, { msg: f.on === '1' ? 'We will email you when somebody replies.' : 'Reply emails are off.' }); },
+  '/unsubscribe': (c, f) => { leaveList(String(f.t || '')); return V.note(c, 'You are off the list', 'We will not email you again.', ['/', 'Go home']); },
   '/admin': async (c, f) => {
     boss(c); const i = id(f.id), done = (m) => adminPage(c, m);
     if (f.kind === 'job' && f.action === 'approve') { db.run("UPDATE jobs SET status='live',expires=? WHERE id=?", now() + 30 * DAY, i); db.run("UPDATE reports SET done=1 WHERE kind='job' AND target=?", i); return done('Job is live for 30 days.'); }
@@ -393,8 +476,20 @@ const POST = {
       if (i) { db.run('UPDATE stories SET title=?,cat=?,img=?,body=?,edited=? WHERE id=?', ...v, now(), i); if (old.img !== v[2]) wipe([old.img]); return go(c, '/stories/' + i); }
       go(c, '/stories/' + db.run('INSERT INTO stories(title,cat,img,body,created) VALUES(?,?,?,?,?)', ...v, now()).lastInsertRowid);
     }); },
+  '/admin/letter': async (c, f) => {
+    boss(c); const bad = (e) => { c.status = 422; return letterPage(c, { v: f, error: e }); };
+    if (f.do === 'stop') { const l = id(f.id); db.run("UPDATE letters SET status='stopped' WHERE id=? AND status='sending'", l); db.run("DELETE FROM letter_to WHERE letter=? AND EXISTS(SELECT 1 FROM letters WHERE id=? AND status='stopped')", l, l); return letterPage(c, { msg: 'Stopped. Emails that already went out cannot be called back.' }); }
+    if (!MAIL) return bad('Set MAIL_PASSWORD in Render first.');
+    let l; try { l = { subject: need(f.subject, 3, 120, 'The subject').replace(/\n/g, ' '), body: need(f.body, 20, 10000, 'The message'), stories: f.stories === '1' ? 1 : 0 }; } catch (e) { return bad(e.message); }
+    if (f.do !== 'send') { try { limit('lettertest', 20, HOUR); await sendMail({ to: c.user.email, ...letterMail(l, '0'.repeat(43)), subject: '[TEST] ' + l.subject }); } catch (e) { return bad('The test was not sent. ' + e.message); } return letterPage(c, { v: f, msg: `Test sent to ${c.user.email}. Read it on your phone before you send it to everybody.` }); }
+    if (f.sure !== '1') return bad('Tick the box to show that you have checked the test email.');
+    if (db.get("SELECT 1 FROM letters WHERE status='sending'")) return bad('Another update is still going out. Wait for it to finish.');
+    const n = db.get('SELECT count(*) n FROM subscribers WHERE confirmed=1').n; if (!n) return bad('Nobody is on the list yet.');
+    db.tx(() => { const x = db.run("INSERT INTO letters(subject,body,stories,status,total,created) VALUES(?,?,?,'sending',?,?)", l.subject, l.body, l.stories, n, now()).lastInsertRowid; db.run('INSERT INTO letter_to(letter,email,token) SELECT ?,email,token FROM subscribers WHERE confirmed=1', x); });
+    pump(100); return letterPage(c, { msg: `On its way to ${n} ${n === 1 ? 'person' : 'people'}. You can close this page.` });
+  },
   '/admin/backup': (c) => { boss(c); const p = path.join(DATA, `backup-${token()}.db`); try { db.raw.exec(`VACUUM INTO '${p.replace(/'/g, "''")}'`); c.type = 'application/octet-stream'; c.file = `howudey-${lagosDay()}.db`; return fs.readFileSync(p); } finally { fs.rmSync(p, { force: true }); } },
-  '/admin/subscribers': (c) => { boss(c); c.type = 'text/csv; charset=utf-8'; c.file = 'subscribers.csv'; const q = (s) => '"' + (/^[=+\-@]/.test(s) ? "'" : '') + s.replace(/"/g, '""') + '"'; return 'email,unsubscribe_link\n' + db.all('SELECT * FROM subscribers ORDER BY created').map((s) => `${q(s.email)},${c.site}/unsubscribe/${s.token}`).join('\n'); }
+  '/admin/subscribers': (c) => { boss(c); c.type = 'text/csv; charset=utf-8'; c.file = 'subscribers.csv'; const q = (s) => '"' + (/^[=+\-@]/.test(s) ? "'" : '') + s.replace(/"/g, '""') + '"'; return 'email,unsubscribe_link\n' + db.all('SELECT * FROM subscribers WHERE confirmed=1 ORDER BY created').map((s) => `${q(s.email)},${c.site}/unsubscribe/${s.token}`).join('\n'); }
 };
 function dynamic(c) {
   let m;
@@ -405,6 +500,8 @@ function dynamic(c) {
   if ((m = /^\/market\/(\d+)$/.exec(c.path))) { const a = db.get('SELECT a.*,u.name,u.created joined FROM ads a JOIN users u ON u.id=a.user_id WHERE a.id=?', id(m[1])); if (a && a.status === 'live' && a.expires < now()) a.status = 'expired'; if (a && (a.status === 'live' || (c.user && (c.user.role === 'admin' || c.user.id === a.user_id)))) return V.ad(c, a); }
   if ((m = /^\/photos\/([\w-]{22}\.jpg)$/.exec(c.path))) { try { const b = fs.readFileSync(path.join(PICS, m[1])); c.type = 'image/jpeg'; c.cache = 'public, max-age=86400'; return b; } catch { throw new Stop(404, 'That photo no dey.'); } }
   if ((m = /^\/unsubscribe\/([\w-]{43})$/.exec(c.path))) return V.leave(c, m[1]);
+  if ((m = /^\/quiet\/([\w-]{43})$/.exec(c.path))) return V.quiet(c, m[1]);
+  if ((m = /^\/subscribed\/([\w-]{43})$/.exec(c.path))) return V.joinList(c, m[1]);
   throw new Stop(404, 'That page no dey.');
 }
 
@@ -438,6 +535,9 @@ async function handle(req, res) {
     c.unconfirmed = !!MAIL && !!c.user && !c.user.verified && c.user.role !== 'admin';
     if (c.method === 'GET') out = await (Object.hasOwn(GET, c.path) ? GET[c.path](c) : dynamic(c));
     else if (c.method === 'POST') {
+      // The "Unsubscribe" button that mail programs show sends this without a website. The secret code in the address is the proof.
+      const quick = /^\/(unsubscribe|quiet)\/([\w-]{43})$/.exec(c.path);
+      if (quick) { req.resume(); limit('quick:' + c.ip, 300, HOUR); if (quick[1] === 'quiet') db.run('UPDATE users SET notify=0 WHERE nkey=?', quick[2]); else leaveList(quick[2]); res.writeHead(200, { ...HEAD, 'Content-Type': 'text/plain' }); return res.end('Done'); }
       let from; try { from = new URL(req.headers.origin).host; } catch { /* none */ }
       if (from !== host) throw new Stop(403, 'This form came from another site. Open HowUDey and try again.');
       if (!Object.hasOwn(POST, c.path)) throw new Stop(404, 'That page no dey.');
@@ -450,6 +550,7 @@ async function handle(req, res) {
   }
   const h = { ...HEAD, 'Cache-Control': (c.status === 200 && c.cache) || 'no-store', 'Content-Type': c.type }; if (c.set.length) h['Set-Cookie'] = c.set; if (c.file) h['Content-Disposition'] = `attachment; filename="${c.file}"`;
   if (c.redirect) { h.Location = c.redirect; c.status = 303; out = ''; }
+  try { countVisit(c, req, String(req.headers.host || '').toLowerCase()); } catch (e) { console.error('Visit count:', e.message); }
   const b = Buffer.isBuffer(out) ? out : Buffer.from(String(out ?? '')); h['Content-Length'] = b.length; res.writeHead(c.status, h); res.end(req.method === 'HEAD' ? undefined : b);
 }
 
@@ -457,6 +558,10 @@ function tidy() {
   // Ads that ended two months ago are removed with their photos.
   for (const a of db.all("SELECT id FROM ads WHERE (status IN ('live','sold') AND expires<?) OR (status='rejected' AND created<?)", now() - 60 * DAY, now() - 120 * DAY)) drop('ad', a.id);
   db.run('DELETE FROM messages WHERE created<?', now() - 365 * DAY);
+  flush(); const d = lagosDay();
+  for (const x of db.all('SELECT DISTINCT day FROM visit_people WHERE day<?', d)) { db.run('UPDATE visit_days SET visitors=(SELECT count(*) FROM visit_people WHERE day=?) WHERE day=?', x.day, x.day); db.run('DELETE FROM visit_people WHERE day=?', x.day); }
+  db.run('UPDATE visit_days SET salt=NULL WHERE day<?', d); db.run('DELETE FROM visit_pages WHERE day<?', lagosDay(now() - 90 * DAY)); db.run('DELETE FROM visit_days WHERE day<?', lagosDay(now() - 730 * DAY));
+  db.run('DELETE FROM notices WHERE at<?', now() - 2 * DAY); db.run('DELETE FROM subscribers WHERE confirmed=0 AND created<?', now() - 30 * DAY);
   const t = now(); db.run('DELETE FROM sessions WHERE expires<?', t); db.run('DELETE FROM resets WHERE expires<?', t); db.run('DELETE FROM confirms WHERE expires<?', t);
   // Accounts that were never confirmed are removed after 30 days. They could not post, so nothing else goes.
   if (MAIL) for (const u of db.all("SELECT * FROM users WHERE verified=0 AND email IS NOT NULL AND role!='admin' AND created<? LIMIT 200", t - 30 * DAY)) erase(u);
@@ -471,9 +576,10 @@ async function start() {
   } else if (!db.get("SELECT 1 FROM users WHERE role='admin'")) console.warn('No admin yet. Set ADMIN_EMAIL and ADMIN_PASSWORD, then restart.');
   const boss = db.get("SELECT id FROM users WHERE role='admin'");
   if (boss && !db.get('SELECT 1 FROM topics') && db.raw.prepare('PRAGMA user_version').get().user_version === 0) { for (const [cat, t, b, p] of require('./lib/starters')) db.run('INSERT INTO topics(user_id,cat,title,body,poll,created) VALUES(?,?,?,?,?,?)', boss.id, cat, t, b, p ? JSON.stringify(p) : null, now()); db.raw.exec('PRAGMA user_version=1'); }
-  tidy(); setInterval(tidy, 10 * 60e3).unref();
+  tidy(); setInterval(tidy, 10 * 60e3).unref(); setInterval(flush, 20e3).unref(); pump(5000 * !E.MAIL_GAP + 200);
   const server = http.createServer((q, r) => handle(q, r).catch((e) => { console.error(e); if (!r.headersSent) r.writeHead(500); r.end(); }));
   server.requestTimeout = 30e3; server.listen(Number(E.PORT) || 3000, E.HOST || undefined, () => console.log('HowUDey is running on port ' + server.address().port));
-  const stop = () => { server.close(() => { db.raw.close(); process.exit(0); }); server.closeIdleConnections(); setTimeout(() => process.exit(0), 5000).unref(); }; process.on('SIGTERM', stop); process.on('SIGINT', stop);
+  const stop = () => { stopping = true; if (!inflight) clearTimeout(pumping); server.close(async () => { await inflight; flush(); db.raw.close(); process.exit(0); }); // an email on its way is finished first
+    server.closeIdleConnections(); setTimeout(() => process.exit(0), 15e3).unref(); }; process.on('SIGTERM', stop); process.on('SIGINT', stop);
 }
 start().catch((e) => { console.error(e.message); process.exit(1); });
