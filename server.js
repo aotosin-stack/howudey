@@ -75,11 +75,14 @@ function adList({ q = '', cat = '', place = '', n = 20, p = 1 }) {
 // Email through the Howudey mailbox. It is on only when MAIL_PASSWORD is set.
 const MAIL = E.MAIL_PASSWORD ? { user: str(E.MAIL_USER, 200) || 'hello@' + new URL(E.SITE_URL || 'https://howudey.com').hostname, pass: E.MAIL_PASSWORD, host: E.MAIL_HOST || 'smtp.forpsi.com', port: Number(E.MAIL_PORT) || 465 } : null;
 const b64 = (t) => Buffer.from(t).toString('base64');
-function sendMail({ to, copy, subject, text, replyTo }) {
+function sendMail({ to, copy, subject, text, page, replyTo }) {
   return new Promise((ok, no) => {
     const word = (t) => [...t.match(/[^]{1,12}/gu)].map((x) => `=?UTF-8?B?${b64(x)}?=`).join('\r\n ');
-    const head = [`From: HowUDey <${MAIL.user}>`, `To: <${to}>`, replyTo && `Reply-To: <${replyTo}>`, `Subject: ${word(subject)}`, `Date: ${new Date().toUTCString().replace('GMT', '+0000')}`, `Message-ID: <${token()}@${MAIL.user.split('@')[1]}>`, 'MIME-Version: 1.0', 'Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: base64'].filter(Boolean).join('\r\n');
-    const steps = [[220, 'EHLO ' + MAIL.user.split('@')[1]], [250, 'AUTH PLAIN ' + b64(`\0${MAIL.user}\0${MAIL.pass}`)], [235, `MAIL FROM:<${MAIL.user}>`], [250, `RCPT TO:<${to}>`], ...(copy ? [[250, `RCPT TO:<${copy}>`]] : []), [250, 'DATA'], [354, head + '\r\n\r\n' + b64(text.replace(/\n/g, '\r\n')).replace(/.{76}/g, '$&\r\n') + '\r\n.'], [250, 'QUIT']];
+    const pack = (t) => b64(t.replace(/\r?\n/g, '\r\n')).replace(/.{76}/g, '$&\r\n'), mark = 'hud' + token(), part = (type, t) => `Content-Type: ${type}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${pack(t)}`;
+    // Designed emails carry a plain text copy too, for simple mail apps.
+    const body = page ? `Content-Type: multipart/alternative; boundary="${mark}"\r\n\r\n--${mark}\r\n${part('text/plain', text)}\r\n--${mark}\r\n${part('text/html', page)}\r\n--${mark}--` : part('text/plain', text);
+    const head = [`From: HowUDey <${MAIL.user}>`, `To: <${to}>`, replyTo && `Reply-To: <${replyTo}>`, `Subject: ${word(subject)}`, `Date: ${new Date().toUTCString().replace('GMT', '+0000')}`, `Message-ID: <${token()}@${MAIL.user.split('@')[1]}>`, 'MIME-Version: 1.0'].filter(Boolean).join('\r\n');
+    const steps = [[220, 'EHLO ' + MAIL.user.split('@')[1]], [250, 'AUTH PLAIN ' + b64(`\0${MAIL.user}\0${MAIL.pass}`)], [235, `MAIL FROM:<${MAIL.user}>`], [250, `RCPT TO:<${to}>`], ...(copy ? [[250, `RCPT TO:<${copy}>`]] : []), [250, 'DATA'], [354, head + '\r\n' + body + '\r\n.'], [250, 'QUIT']];
     let i = 0, buf = '', over = false; const s = tls.connect({ host: MAIL.host, port: MAIL.port, servername: MAIL.host });
     const end = (e) => { if (over) return; over = true; clearTimeout(timer); if (e) { s.destroy(); no(e); } else { s.end(); ok(); } };
     const timer = setTimeout(() => end(new Error('The mail server did not answer in time.')), 20e3);
@@ -197,7 +200,9 @@ const POST = {
     const h = await hash(pw);
     if (email === adminMail || db.get('SELECT 1 FROM users WHERE email=?', email)) throw new Stop(422, 'That email already has an account. Sign in instead.');
     if (db.get('SELECT 1 FROM users WHERE name=?', name)) throw new Stop(422, 'Somebody has that name already. Choose another.');
-    signIn(c, db.run('INSERT INTO users(email,name,pass,created) VALUES(?,?,?,?)', email, name, h, now()).lastInsertRowid); go(c, local(f.next));
+    signIn(c, db.run('INSERT INTO users(email,name,pass,created) VALUES(?,?,?,?)', email, name, h, now()).lastInsertRowid);
+    try { if (MAIL) { limit('welcome', 500, DAY); const w = V.welcome(c.site, name); sendMail({ to: email, ...w }).catch((e) => console.error('Welcome email was not sent:', e.message)); } } catch { /* joining still works when the daily email limit is reached */ }
+    go(c, local(f.next));
   }),
   '/login': (c, f) => again(c, (e) => V.auth(c, 'login', { email: f.email, next: local(f.next) }, e), async () => {
     const email = mail(f.email); limit('login:' + c.ip, 200, HOUR / 4); limit('login:' + email, 10, HOUR / 4);

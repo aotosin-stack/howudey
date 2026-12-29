@@ -3,7 +3,7 @@
 const fs = require('node:fs'), path = require('node:path');
 const want = {
   lib: ['db.js', 'html.js', 'logo.js', 'starters.js', 'views.js'],
-  public: ['app.js', 'sw.js', 'style.css', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png', 'og.png', 'jakarta.woff2', 'jakarta-ext.woff2', 'font-license.txt'],
+  public: ['app.js', 'sw.js', 'style.css', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png', 'og.png', 'email-logo.png', 'jakarta.woff2', 'jakarta-ext.woff2', 'font-license.txt'],
   'public/img': ['hero.jpg', 'music.jpg', 'football.jpg', 'bridge.jpg', 'jollof.jpg', 'london.jpg']
 };
 const missing = [];
