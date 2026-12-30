@@ -314,6 +314,8 @@ function adPage(c, i, error, draft) {
 }
 // Anybody can read these comments, so phone numbers and email addresses stay out: buyers use the Chat button, and people apply through the job post.
 const PHONE = /(?:(?<![\d,.])(?:\+|00)[\s.-]?[1-9](?:[\s().-]*\d){8,13}|(?<!\d)(?:234[\s.-]*|0[\s.-]*)[789][\s.-]*[01](?:[\s.-]*\d){8})(?!\d)/;
+// A slow network makes people press the button again. The same words from the same person within ten minutes count once.
+const twice = (c, table, col, i, body) => db.get(`SELECT id FROM ${table} WHERE ${col}=? AND user_id=? AND body=? AND created>? ORDER BY id DESC LIMIT 1`, i, c.user.id, body, now() - 6e5)?.id;
 const noContacts = (c, kind, body) => { if (c.user.role !== 'admin' && (PHONE.test(body.normalize('NFKC')) || /[^\s@]+@[^\s@]+\.[^\s@]+/.test(body))) throw new Stop(422, 'Everybody can read comments, so please remove the phone number or email address. ' + (kind === 'job' ? 'Apply through the job post.' : 'Buyers can use the Chat button.')); };
 // People can change their own discussions and comments. The page then shows that the text was edited. A quick vote stays as it was, because people have voted on it.
 function myPost(c, kind, i) {
@@ -335,7 +337,7 @@ function listingTalk(c, f, kind, view) {
   full(c); const i = id(f.id), [col, at, table] = TALK[kind + 'talk'];
   return again(c, (e) => view(c, i, e, f.body), () => {
     const x = db.get(`SELECT title,user_id,status,expires FROM ${table} WHERE id=?`, i); if (!isOpen(x)) throw new Stop(404, kind === 'job' ? 'That job no dey again.' : 'That ad no dey again.');
-    const body = need(f.body, 2, 2000, 'Your comment'); noLinks(c, body);
+    const body = need(f.body, 2, 2000, 'Your comment'), old = twice(c, kind + '_comments', col, i, body); if (old) return go(c, `${at}${i}#c${old}`); noLinks(c, body);
     noContacts(c, kind, body);
     limit('comment:' + c.user.id, 40, HOUR);
     const to = `${at}${i}#c${db.run(`INSERT INTO ${kind}_comments(${col},user_id,body,created) VALUES(?,?,?,?)`, i, c.user.id, body, now()).lastInsertRowid}`;
@@ -508,18 +510,19 @@ const POST = {
   '/new': (c, f) => { full(c); return again(c, (e) => V.newTopic(c, f, e), () => {
     const title = need(f.title, 8, 120, 'The topic').replace(/\n/g, ' '), body = need(f.body, 2, 5000, 'The text'), cat = pick(f.cat, Object.keys(V.CATS), 'topic area');
     const o = [...new Set(str(f.poll, 400).split('\n').map((x) => x.trim()).filter(Boolean))]; if (o.length && (o.length < 2 || o.length > 4 || o.some((x) => x.length > 60))) throw new Stop(422, 'A quick vote needs 2 to 4 different answers, each under 60 characters.');
+    const old = twice(c, 'topics', 'title', title, body); if (old) return go(c, '/t/' + old);
     noLinks(c, title, body, ...o); limit('topic:' + c.user.id, 8, HOUR);
     go(c, '/t/' + db.run('INSERT INTO topics(user_id,cat,title,body,poll,created) VALUES(?,?,?,?,?,?)', c.user.id, cat, title, body, o.length ? JSON.stringify(o) : null, now()).lastInsertRowid);
   }); },
   '/comment': (c, f) => { full(c); const i = id(f.id); return again(c, (e) => topicPage(c, i, e, f.body), () => {
     const t = db.get('SELECT hidden,title,user_id FROM topics WHERE id=?', i); if (!t || t.hidden) throw new Stop(404, 'That gist no dey again.');
-    const body = need(f.body, 2, 2000, 'Your comment'); noLinks(c, body); limit('comment:' + c.user.id, 40, HOUR);
+    const body = need(f.body, 2, 2000, 'Your comment'), old = twice(c, 'comments', 'topic_id', i, body); if (old) return go(c, `/t/${i}#c${old}`); noLinks(c, body); limit('comment:' + c.user.id, 40, HOUR);
     const to = `/t/${i}#c${db.run('INSERT INTO comments(topic_id,user_id,body,created) VALUES(?,?,?,?)', i, c.user.id, body, now()).lastInsertRowid}`;
     tellPeople(c, 'topic', i, t.title, to, body, t.user_id); go(c, to);
   }); },
   '/story-comment': (c, f) => { full(c); const i = id(f.id); return again(c, (e) => storyPage(c, i, e, f.body), () => {
     const t = db.get('SELECT title FROM stories WHERE id=?', i); if (!t) throw new Stop(404, 'That story no dey again.');
-    const body = need(f.body, 2, 2000, 'Your comment'); noLinks(c, body); limit('comment:' + c.user.id, 40, HOUR);
+    const body = need(f.body, 2, 2000, 'Your comment'), old = twice(c, 'story_comments', 'story_id', i, body); if (old) return go(c, `/stories/${i}#c${old}`); noLinks(c, body); limit('comment:' + c.user.id, 40, HOUR);
     const to = `/stories/${i}#c${db.run('INSERT INTO story_comments(story_id,user_id,body,created) VALUES(?,?,?,?)', i, c.user.id, body, now()).lastInsertRowid}`;
     tellPeople(c, 'story', i, t.title, to, body, 0); go(c, to);
   }); },
