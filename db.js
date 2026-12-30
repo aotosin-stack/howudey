@@ -65,6 +65,8 @@ CREATE TABLE IF NOT EXISTS subscribers(email TEXT PRIMARY KEY COLLATE NOCASE, to
   if (!raw.prepare('PRAGMA table_info(ads)').all().some((c) => c.name === 'thumb')) raw.exec('ALTER TABLE ads ADD COLUMN thumb TEXT');
   // Added later: sellers can edit an ad.
   if (!raw.prepare('PRAGMA table_info(ads)').all().some((c) => c.name === 'edited')) raw.exec('ALTER TABLE ads ADD COLUMN edited INTEGER');
+  // Added later: changes to a live ad that wait for the admin. Everybody sees the old version until then.
+  if (!raw.prepare('PRAGMA table_info(ads)').all().some((c) => c.name === 'draft')) raw.exec('ALTER TABLE ads ADD COLUMN draft TEXT');
   const cache = new Map();
   const prep = (sql) => { let s = cache.get(sql); if (!s) cache.set(sql, (s = raw.prepare(sql))); return s; };
   return {

@@ -269,7 +269,10 @@ const target = (f, kinds) => { const k = pick(f.kind, kinds, 'type'), i = id(f.i
 const listed = (k) => k === 'job' || k === 'ad'; // these have a status; topics and comments have a hidden flag
 const isOpen = (x) => !!x && x.status === 'live' && x.expires > now();
 const visible = (c, k, x) => { if (listed(k) ? x.status !== 'live' : x.hidden || (k === 'comment' && db.get('SELECT hidden FROM topics WHERE id=?', x.topic_id).hidden) || ((k === 'jobtalk' || k === 'adtalk') && !isOpen(db.get(`SELECT status,expires FROM ${TALK[k][2]} WHERE id=?`, x[TALK[k][0]])))) throw new Stop(404, 'That post no dey again.'); };
-const adPics = (i) => { const a = db.get('SELECT photos,thumb FROM ads WHERE id=?', i); return a ? [...JSON.parse(a.photos), a.thumb] : []; };
+// Changes waiting for the admin: { title, cat, about, photos, thumb, at }, or { no: 1 } after the admin refused them.
+const draftOf = (a) => { const d = a.draft ? JSON.parse(a.draft) : null; return d && !d.no ? d : null; };
+const allPics = (a) => { const d = draftOf(a); return [...new Set([...JSON.parse(a.photos), a.thumb, ...(d ? [...d.photos, d.thumb] : [])].filter(Boolean))]; };
+const adPics = (i) => { const a = db.get('SELECT photos,thumb,draft FROM ads WHERE id=?', i); return a ? allPics(a) : []; };
 function drop(k, i) {
   const pics = k === 'ad' ? adPics(i) : [];
   db.tx(() => {
@@ -327,16 +330,17 @@ const adFields = (f) => [need(f.title, 3, 80, 'The title').replace(/\n/g, ' '), 
 const myAd = (c, i) => { const a = db.get('SELECT * FROM ads WHERE id=?', i); if (!a || a.user_id !== c.user.id) throw new Stop(404, 'That ad no dey for your account.'); if (a.status !== 'live' && a.status !== 'pending') throw new Stop(422, 'This ad can no longer be changed. Post a new one.'); return a; };
 function saveAd(c, f, a) {
   const v = adFields(f); noLinks(c, ...v); limit('adedit:' + c.user.id, 30, HOUR);
-  const had = JSON.parse(a.photos), fresh = [], pics = []; let thumb = null;
+  const d = draftOf(a), had = allPics(a), first = JSON.parse(a.photos)[0], fresh = [], pics = []; let thumb = null;
   try {
     // A photo is either the name of one the ad already has, or a new picture.
     for (let n = 1; n <= 4; n++) { const x = String(f['photo' + n] || ''); if (!x) continue; if (PIC.test(x)) { if (had.includes(x) && !pics.includes(x)) pics.push(x); continue; } const [p] = savePhotos({ photo1: x }); fresh.push(p); pics.push(p); }
-    if (pics.length && pics[0] === had[0]) thumb = a.thumb;
-    if (pics.length && f.thumb && !(thumb && pics[0] === had[0]) && String(f.thumb).length < THUMB_MAX * 1.4) { try { [thumb] = savePhotos({ photo1: f.thumb }); fresh.push(thumb); } catch (e) { if (!(e instanceof Stop)) throw e; } }
-    // A new seller's changed words or pictures are checked again. A new price, place or number goes up at once.
-    const same = v[0] === a.title && v[1] === a.cat && v[4] === a.about && JSON.stringify(pics) === a.photos, status = a.status === 'live' && !same && c.user.role !== 'admin' && !trusted(c.user.id) ? 'pending' : a.status;
-    db.run('UPDATE ads SET title=?,cat=?,price=?,place=?,about=?,phone=?,photos=?,thumb=?,status=?,edited=? WHERE id=?', ...v, JSON.stringify(pics), thumb, status, now(), a.id);
-    wipe([...had, a.thumb].filter((x) => x && x !== thumb && !pics.includes(x))); return status;
+    if (pics.length) thumb = pics[0] === first ? a.thumb : d && pics[0] === d.photos[0] ? d.thumb : null;
+    if (pics.length && f.thumb && !thumb && String(f.thumb).length < THUMB_MAX * 1.4) { try { [thumb] = savePhotos({ photo1: f.thumb }); fresh.push(thumb); } catch (e) { if (!(e instanceof Stop)) throw e; } }
+    // A new seller's changed words or pictures wait for the admin, and the old version stays up. A new price, place or number shows at once.
+    const same = v[0] === a.title && v[1] === a.cat && v[4] === a.about && JSON.stringify(pics) === a.photos, wait = a.status === 'live' && !same && c.user.role !== 'admin' && !trusted(c.user.id);
+    if (wait) db.run('UPDATE ads SET price=?,place=?,phone=?,draft=?,edited=CASE WHEN price!=? OR place!=? THEN ? ELSE edited END WHERE id=?', v[2], v[3], v[5], JSON.stringify({ title: v[0], cat: v[1], about: v[4], photos: pics, thumb, at: now() }), v[2], v[3], now(), a.id);
+    else db.run('UPDATE ads SET title=?,cat=?,price=?,place=?,about=?,phone=?,photos=?,thumb=?,draft=NULL,edited=? WHERE id=?', ...v, JSON.stringify(pics), thumb, now(), a.id);
+    const keep = adPics(a.id); wipe(had.filter((x) => !keep.includes(x))); return wait ? 'wait' : a.status;
   } catch (e) { wipe(fresh); throw e; }
 }
 const STORIES = 'SELECT s.*,(SELECT count(*) FROM story_comments WHERE story_id=s.id AND hidden=0) replies FROM stories s ORDER BY s.id DESC LIMIT ';
@@ -375,6 +379,7 @@ const GET = {
   '/contact': (c) => V.contactForm(c, c.user && c.user.role !== 'admin' ? { name: c.user.name, email: c.user.email } : {}),
   '/rules': V.rules, '/privacy': V.privacy, '/terms': V.terms,
   '/admin': (c) => { boss(c); return adminPage(c); },
+  '/admin/members': (c) => { boss(c); return membersPage(c); },
   '/admin/visitors': (c) => { boss(c); return visitorsPage(c); },
   '/admin/letter': (c) => { boss(c); return letterPage(c, { v: { stories: '1' } }); },
   '/robots.txt': (c) => { c.type = 'text/plain; charset=utf-8'; return `User-agent: *\nDisallow: /admin\nDisallow: /account\nDisallow: /search\nDisallow: /reset\nDisallow: /confirm\nDisallow: /auth\nSitemap: ${c.home}/sitemap.xml\n`; },
@@ -383,10 +388,17 @@ const GET = {
 };
 const unread = () => db.get('SELECT count(*) n FROM messages WHERE done=0').n;
 function confirmed(c, r) { db.run('UPDATE users SET verified=1 WHERE id=?', r.user_id); db.run('UPDATE subscribers SET confirmed=1 WHERE email=(SELECT email FROM users WHERE id=?)', r.user_id); if (uid(c) === r.user_id) c.unconfirmed = false; return V.note(c, 'Your email is confirmed', 'Thank you! You can now post, comment, vote and sell.', [r.back, r.back === '/' ? 'Go to HowUDey' : 'Continue']); }
+const memberNames = (u) => ({ ...u, names: db.all('SELECT old,admin,at FROM names WHERE user_id=? ORDER BY id DESC LIMIT 10', u.id) });
+const SHOW = { '': '', waiting: " AND verified=0 AND role!='admin'", suspended: ' AND banned=1' };
+function membersPage(c) {
+  const s = c.url.searchParams, q = str(s.get('q'), 100), show = Object.hasOwn(SHOW, s.get('show') || '') ? s.get('show') || '' : '', p = pageNo(c), x = q.toLowerCase(), a = q ? [x, x, x] : [];
+  const r = db.all(`SELECT id,name,email,role,banned,verified,google IS NOT NULL google,created FROM users WHERE email IS NOT NULL${SHOW[show]}${q ? ` AND (${has(['name', 'email'])} OR id IN (SELECT user_id FROM names WHERE ${has(['old'])}))` : ''} ORDER BY id DESC LIMIT 51 OFFSET ?`, ...a, (p - 1) * 50);
+  const n = (w) => db.get('SELECT count(*) n FROM users WHERE email IS NOT NULL' + w).n; return V.members(c, { q, show, p, more: r.length > 50, list: r.slice(0, 50), n: { all: n(''), waiting: n(SHOW.waiting), suspended: n(SHOW.suspended), week: n(' AND created>' + (now() - 7 * DAY)) } });
+}
 function adminPage(c, msg, x = {}) {
-  const n = (s, ...a) => db.get('SELECT count(*) n FROM ' + s, ...a).n, m = str(c.url.searchParams.get('m'), 100);
+  const n = (s, ...a) => db.get('SELECT count(*) n FROM ' + s, ...a).n, m = str(c.url.searchParams.get('m'), 100), u = parseInt(c.url.searchParams.get('u'), 10) || 0;
   const reports = db.all('SELECT kind,target,count(*) n FROM reports WHERE done=0 GROUP BY kind,target ORDER BY n DESC LIMIT 100').map((r) => { const x = db.get(`SELECT x.*,u.name uname,u.id uid FROM ${KIND[r.kind]} x JOIN users u ON u.id=x.user_id WHERE x.id=?`, r.target); return x && { ...r, uid: x.uid, name: x.uname, hidden: listed(r.kind) ? x.status !== 'live' : x.hidden, text: (x.title || x.body).slice(0, 300), link: TALK[r.kind] ? `${TALK[r.kind][1]}${x[TALK[r.kind][0]]}#c${x.id}` : r.kind === 'job' ? '/jobs/' + x.id : r.kind === 'ad' ? '/market/' + x.id : '/t/' + x.id }; }).filter(Boolean);
-  flush(); return V.admin(c, { msg, m, ...x, space: space(), keep: KEEP_FREE, visitors: db.get('SELECT count(*) n FROM visit_people WHERE day=?', lagosDay()).n, mail: MAIL?.user, old: db.all('SELECT * FROM messages WHERE done=1 ORDER BY id DESC LIMIT 20'), messages: db.all('SELECT * FROM messages WHERE done=0 ORDER BY id DESC LIMIT 100'), members: m ? db.all(`SELECT * FROM users WHERE email IS NOT NULL AND (${has(['name', 'email'])} OR id IN (SELECT user_id FROM names WHERE ${has(['old'])})) LIMIT 20`, m.toLowerCase(), m.toLowerCase(), m.toLowerCase()).map((u) => ({ ...u, names: db.all('SELECT old,admin,at FROM names WHERE user_id=? ORDER BY id DESC LIMIT 10', u.id) })) : [], reports,
+  flush(); return V.admin(c, { msg, m, ...x, space: space(), keep: KEEP_FREE, changes: db.all("SELECT a.*,u.name,u.email FROM ads a JOIN users u ON u.id=a.user_id WHERE status='live' AND draft IS NOT NULL ORDER BY a.id LIMIT 100").map((a) => ({ ...a, d: draftOf(a) })).filter((a) => a.d), visitors: db.get('SELECT count(*) n FROM visit_people WHERE day=?', lagosDay()).n, mail: MAIL?.user, old: db.all('SELECT * FROM messages WHERE done=1 ORDER BY id DESC LIMIT 20'), messages: db.all('SELECT * FROM messages WHERE done=0 ORDER BY id DESC LIMIT 100'), members: u ? db.all('SELECT * FROM users WHERE id=? AND email IS NOT NULL', u).map(memberNames) : m ? db.all(`SELECT * FROM users WHERE email IS NOT NULL AND (${has(['name', 'email'])} OR id IN (SELECT user_id FROM names WHERE ${has(['old'])})) LIMIT 20`, m.toLowerCase(), m.toLowerCase(), m.toLowerCase()).map(memberNames) : [], reports,
     n: { users: n('users WHERE email IS NOT NULL'), topics: n('topics'), comments: n('comments') + n('story_comments') + n('job_comments') + n('ad_comments'), jobs: n("jobs WHERE status='live' AND expires>?", now()), moods: n('moods WHERE day=?', lagosDay()), subs: n('subscribers WHERE confirmed=1') },
     pending: db.all("SELECT j.*,u.name,u.email FROM jobs j JOIN users u ON u.id=j.user_id WHERE status='pending' ORDER BY j.id LIMIT 100"), pendingAds: db.all("SELECT a.*,u.name,u.email FROM ads a JOIN users u ON u.id=a.user_id WHERE status='pending' ORDER BY a.id LIMIT 100"), stories: db.all('SELECT id,title FROM stories ORDER BY id DESC LIMIT 30') });
 }
@@ -528,7 +540,7 @@ const POST = {
   }); },
   '/market/edit': (c, f) => { full(c); const a = myAd(c, id(f.id)); return again(c, (e) => V.newAd(c, { ...f, id: a.id }, e, a), () => {
     if (saveAd(c, f, a) === 'live') return go(c, '/market/' + a.id);
-    return V.note(c, 'Changes saved', 'We will check them before your ad goes up again. You can follow it on your account page.', ['/account', 'Open my account']);
+    return V.note(c, 'Changes saved', db.get('SELECT status FROM ads WHERE id=?', a.id).status === 'live' ? 'We will check them soon. Until then, everybody still sees the old version of your ad.' : 'We will check your ad before it goes up.', ['/market/' + a.id, 'Back to my ad']);
   }); },
   '/market/status': (c, f) => {
     member(c); const i = id(f.id), x = db.get('SELECT * FROM ads WHERE id=? AND user_id=?', i, c.user.id); if (!x) throw new Stop(404, 'That ad no dey.');
@@ -571,7 +583,14 @@ const POST = {
     boss(c); const i = id(f.id), done = (m) => adminPage(c, m);
     if (f.kind === 'job' && f.action === 'approve') { db.run("UPDATE jobs SET status='live',expires=? WHERE id=?", now() + 30 * DAY, i); db.run("UPDATE reports SET done=1 WHERE kind='job' AND target=?", i); return done('Job is live for 30 days.'); }
     if (f.kind === 'job' && f.action === 'reject') { db.run("UPDATE jobs SET status='rejected' WHERE id=?", i); db.run("UPDATE reports SET done=1 WHERE kind='job' AND target=?", i); return done('Job rejected.'); }
+    if (f.kind === 'ad' && ['accept', 'refuse'].includes(f.action)) {
+      const a = db.get('SELECT * FROM ads WHERE id=?', i), d = a && draftOf(a); if (!d || a.status !== 'live') throw new Stop(404, 'Those changes are no longer waiting.');
+      if (String(d.at) !== f.at) { c.status = 422; return adminPage(c, '', { error: 'The seller changed this ad again after you opened the page. Please look at the new version.' }); }
+      if (f.action === 'accept') db.run('UPDATE ads SET title=?,cat=?,about=?,photos=?,thumb=?,draft=NULL,edited=? WHERE id=?', d.title, d.cat, d.about, JSON.stringify(d.photos), d.thumb, now(), i); else db.run('UPDATE ads SET draft=? WHERE id=?', '{"no":1}', i);
+      const keep = adPics(i); wipe(allPics(a).filter((x) => !keep.includes(x))); return done(f.action === 'accept' ? 'The new version is live.' : 'Changes refused. The old version stays up.');
+    }
     if (f.kind === 'ad' && ['approve', 'reject', 'keep', 'remove'].includes(f.action)) {
+      if (f.action === 'approve' && f.at !== undefined && f.at !== String(db.get('SELECT edited FROM ads WHERE id=?', i)?.edited || 0)) { c.status = 422; return adminPage(c, '', { error: 'The seller changed this ad after you opened the page. Please look at the new version.' }); }
       const yes = f.action === 'approve' || f.action === 'keep';
       if (yes) db.run("UPDATE ads SET status='live',approved=1,expires=max(coalesce(expires,0),?) WHERE id=? AND status!='sold'", now() + (f.action === 'approve' ? 30 : 7) * DAY, i); else { const o = db.get('SELECT user_id FROM ads WHERE id=?', i); if (o) { db.run("UPDATE ads SET status='rejected' WHERE id=?", i); db.run('UPDATE ads SET approved=0 WHERE user_id=?', o.user_id); } }
       db.run("UPDATE reports SET done=1 WHERE kind='ad' AND target=?", i); return done(yes ? 'Ad is live.' : 'Ad rejected.');
@@ -627,7 +646,7 @@ function dynamic(c) {
   if ((m = /^\/stories\/(\d+)\/edit$/.exec(c.path))) { boss(c); const x = db.get('SELECT * FROM stories WHERE id=?', id(m[1])); if (!x) throw new Stop(404, 'That story no dey again.'); return V.editStory(c, x); }
   if ((m = /^\/stories\/(\d+)$/.exec(c.path))) return storyPage(c, id(m[1]));
   if ((m = /^\/jobs\/(\d+)$/.exec(c.path))) return jobPage(c, id(m[1]));
-  if ((m = /^\/market\/(\d+)\/edit$/.exec(c.path))) { full(c); const a = myAd(c, id(m[1])); return V.newAd(c, { ...a, ...Object.fromEntries(JSON.parse(a.photos).map((x, n) => ['photo' + (n + 1), x])) }, '', a); }
+  if ((m = /^\/market\/(\d+)\/edit$/.exec(c.path))) { full(c); const a = myAd(c, id(m[1])), d = draftOf(a); return V.newAd(c, { ...a, ...d, ...Object.fromEntries((d ? d.photos : JSON.parse(a.photos)).map((x, n) => ['photo' + (n + 1), x])) }, '', a); }
   if ((m = /^\/market\/(\d+)$/.exec(c.path))) return adPage(c, id(m[1]));
   if ((m = /^\/photos\/([\w-]{22}\.jpg)$/.exec(c.path))) { try { const b = fs.readFileSync(path.join(PICS, m[1])); c.type = 'image/jpeg'; c.cache = 'private, max-age=2592000, immutable'; return b; } catch { throw new Stop(404, 'That photo no dey.'); } }
   if ((m = /^\/unsubscribe\/([\w-]{43})$/.exec(c.path))) return V.leave(c, m[1]);
