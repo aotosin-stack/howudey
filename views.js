@@ -4,7 +4,7 @@ const LOGO = raw(require('./logo'));
 
 const CATS = {
   money: 'Money and prices', hustle: 'Hustle ideas', skills: 'Learn skills', scholarships: 'Scholarships', japa: 'Japa & Diaspora',
-  music: 'Afrobeats', football: 'Football', food: 'Food', life: 'Lifestyle', love: 'Relationships', tech: 'Phones and tech'
+  music: 'Afrobeats', nollywood: 'Nollywood', politics: 'Politics', football: 'Football', food: 'Food', life: 'Lifestyle', love: 'Relationships', tech: 'Phones and tech'
 };
 const MOODS = [
   { t: 'I dey alright', c: '#187a42', b: '#cdeed9', m: 'M10 21q8 9 16 0', r: 'We thank God. Carry the good energy go.' },
