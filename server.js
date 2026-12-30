@@ -287,7 +287,7 @@ function erase(who, posts) {
   const u = who.id;
   if (posts) for (const k of ['topic', ...Object.keys(TALK)]) for (const x of db.all(`SELECT id FROM ${KIND[k]} WHERE user_id=?`, who.id)) drop(k, x.id);
   for (const k of ['ad', 'job']) for (const a of db.all(`SELECT id FROM ${KIND[k]} WHERE user_id=?`, u)) drop(k, a.id);
-  db.tx(() => { for (const t of ['saves', 'votes', 'pollvotes', 'reports', 'sessions', 'resets', 'confirms', 'notices', 'messages', 'names']) db.run(`DELETE FROM ${t} WHERE user_id=?`, u); db.run('DELETE FROM subscribers WHERE email=?', who.email); db.run('DELETE FROM letter_to WHERE email=?', who.email); db.run("UPDATE users SET email=NULL,pass=NULL,nkey=NULL,google=NULL,name='Former member '||id WHERE id=?", u); });
+  db.tx(() => { for (const t of ['saves', 'votes', 'pollvotes', 'reports', 'sessions', 'resets', 'confirms', 'notices', 'messages', 'names', 'quiz_scores']) db.run(`DELETE FROM ${t} WHERE user_id=?`, u); db.run('DELETE FROM subscribers WHERE email=?', who.email); db.run('DELETE FROM letter_to WHERE email=?', who.email); db.run("UPDATE users SET email=NULL,pass=NULL,nkey=NULL,google=NULL,name='Former member '||id WHERE id=?", u); });
 }
 function topicPage(c, i, error, draft) {
   const t = db.get(`SELECT ${F} FROM topics t JOIN users u ON u.id=t.user_id WHERE t.id=?`, uid(c), i);
@@ -367,8 +367,39 @@ const me = (c, x = {}) => V.account(c, { ...x, wait: nameWait(c.user.id), saved:
 // Shows the form again with what the person typed when something is wrong.
 const again = (c, view, fn) => { const bad = (e) => { if (!(e instanceof Stop) || ![422, 429].includes(e.code)) throw e; c.status = e.code; return view(e.message); }; try { const r = fn(); return r instanceof Promise ? r.catch(bad) : r; } catch (e) { return bad(e); } };
 
+// ---- You Sabi? Five questions a day, the same five for everybody. The day changes at midnight in Nigeria.
+db.tx(() => { for (const x of require('./lib/quiz')) db.run('INSERT OR IGNORE INTO quiz(key,q,options,why) VALUES(?,?,?,?)', x.key, x.q, JSON.stringify(x.options), x.why); });
+const NEXT_UP = 'off, used IS NOT NULL, mine DESC, used, id'; // questions nobody has seen come first, and the admin's own before the rest
+function quizDay() {
+  const day = lagosDay(); let d = db.get('SELECT * FROM quiz_days WHERE day=?', day);
+  if (!d) db.tx(() => {
+    const ids = db.all(`SELECT id FROM quiz WHERE off=0 ORDER BY ${NEXT_UP} LIMIT 5`).map((x) => x.id); for (const i of ids) db.run('UPDATE quiz SET used=? WHERE id=?', day, i);
+    db.run('INSERT INTO quiz_days(day,ids) VALUES(?,?)', day, JSON.stringify(ids)); d = { day, ids: JSON.stringify(ids), plays: 0, total: 0 };
+  });
+  // In the table, the right answer is always first. Here the four are mixed, in the same way for everybody.
+  const list = JSON.parse(d.ids).map((i) => db.get('SELECT * FROM quiz WHERE id=?', i)).map((x) => ({ q: x.q, why: x.why, options: JSON.parse(x.options).map((text, k) => ({ text, right: k === 0, o: sha(`${day}:${x.id}:${k}`) })).sort((a, b) => (a.o < b.o ? -1 : 1)) }));
+  return { ...d, list };
+}
+const marks = (d, a) => d.list.map((x, i) => !!x.options[+a[i]]?.right);
+const saveScore = (c, d, a) => { const score = marks(d, a).filter(Boolean).length; db.run('INSERT OR IGNORE INTO quiz_scores VALUES(?,?,?,?,?)', c.user.id, d.day, a, score, now()); return score; };
+// What this person answered today. Visitors have it in a cookie; if they sign in, it becomes their score, so nobody gets a second try.
+function played(c, d) {
+  const row = c.user && db.get('SELECT answers FROM quiz_scores WHERE user_id=? AND day=?', c.user.id, d.day); if (row) return row.answers;
+  const [day, a] = String(c.cookies.hud_q || '').split('.'); if (day !== d.day || !/^[0-3]+$/.test(a || '') || a.length !== d.list.length) return '';
+  if (c.user) { saveScore(c, d, a); cookie(c, 'hud_q', '', 0); } return a;
+}
+const plusDays = (day, n) => new Date(Date.parse(day + 'T12:00:00Z') + n * DAY).toISOString().slice(0, 10);
+function quizPage(c, error, f = {}) {
+  const d = quizDay(), a = played(c, d), week = plusDays(d.day, -((new Date(d.day + 'T12:00:00Z').getUTCDay() + 6) % 7)); let streak = 0, mine = null;
+  if (c.user) { mine = db.get('SELECT coalesce(sum(score),0) n FROM quiz_scores WHERE user_id=? AND day>=?', c.user.id, week).n; const days = new Set(db.all('SELECT day FROM quiz_scores WHERE user_id=? ORDER BY day DESC LIMIT 400', c.user.id).map((x) => x.day)); while (days.has(plusDays(d.day, -streak))) streak++; }
+  const board = db.all("SELECT u.id,u.name,sum(s.score) points,count(*) days FROM quiz_scores s JOIN users u ON u.id=s.user_id WHERE s.day>=? AND u.banned=0 AND u.verified=1 AND u.email IS NOT NULL AND u.role!='admin' GROUP BY u.id ORDER BY points DESC,max(s.at) LIMIT 10", week);
+  return V.quiz(c, { d, a, marks: a ? marks(d, a) : [], error, f, board, mine, streak, lead: topics(c, { n: 1 })[0] });
+}
+const quizBrief = (c) => { const d = quizDay(), a = played(c, d); return { n: d.list.length, score: a ? marks(d, a).filter(Boolean).length : null }; };
+const quizAdmin = (c, x = {}) => { const p = pageNo(c), r = db.all(`SELECT * FROM quiz ORDER BY ${NEXT_UP} LIMIT 31 OFFSET ?`, (p - 1) * 30); return V.quizAdmin(c, { ...x, p, more: r.length > 30, list: r.slice(0, 30).map((q) => ({ ...q, options: JSON.parse(q.options) })), fresh: db.get('SELECT count(*) n FROM quiz WHERE off=0 AND used IS NULL').n, today: quizDay() }); };
+
 const GET = {
-  '/': (c) => { const hot = topics(c, { n: 5 }); return V.home(c, { hot: hot.slice(0, 4), lead: hot[0], mood: moodData(c), jobs: jobList({ n: 3 }).slice(0, 3), ads: adList({ n: 4 }).slice(0, 4), stories: db.all(STORIES + 9) }); },
+  '/': (c) => { const hot = topics(c, { n: 5 }); return V.home(c, { hot: hot.slice(0, 4), lead: hot[0], mood: moodData(c), jobs: jobList({ n: 3 }).slice(0, 3), ads: adList({ n: 4 }).slice(0, 4), quiz: quizBrief(c), stories: db.all(STORIES + 9) }); },
   '/community': (c) => { const s = c.url.searchParams, cat = Object.hasOwn(V.CATS, s.get('c') || '') ? s.get('c') : '', q = str(s.get('q'), 80), sort = s.get('s') === 'new' ? 'new' : 'hot', p = pageNo(c), r = topics(c, { cat, q, sort, p }); return V.community(c, { cat, q, sort, p, topics: r.slice(0, 20), more: r.length > 20 }); },
   '/new': (c) => { full(c); return V.newTopic(c, { cat: c.url.searchParams.get('c') }); },
   '/jobs': (c) => { const s = c.url.searchParams, q = str(s.get('q'), 80), place = V.PLACES.includes(s.get('place')) ? s.get('place') : '', p = pageNo(c), r = jobList({ q, place, p }); return V.jobs(c, { q, place, p, jobs: r.slice(0, 20), more: r.length > 20 }); },
@@ -398,11 +429,13 @@ const GET = {
   '/contact': (c) => V.contactForm(c, c.user && c.user.role !== 'admin' ? { name: c.user.name, email: c.user.email } : {}),
   '/rules': V.rules, '/privacy': V.privacy, '/terms': V.terms,
   '/admin': (c) => { boss(c); return adminPage(c); },
+  '/quiz': (c) => quizPage(c),
+  '/admin/quiz': (c) => { boss(c); return quizAdmin(c); },
   '/admin/members': (c) => { boss(c); return membersPage(c); },
   '/admin/visitors': (c) => { boss(c); return visitorsPage(c); },
   '/admin/letter': (c) => { boss(c); return letterPage(c, { v: { stories: '1' } }); },
   '/robots.txt': (c) => { c.type = 'text/plain; charset=utf-8'; return `User-agent: *\nDisallow: /admin\nDisallow: /account\nDisallow: /search\nDisallow: /reset\nDisallow: /confirm\nDisallow: /auth\nSitemap: ${c.home}/sitemap.xml\n`; },
-  '/sitemap.xml': (c) => { c.type = 'application/xml'; const u = ['/', '/community', '/jobs', '/market', '/stories', '/contact', '/rules', ...db.all('SELECT id FROM topics WHERE hidden=0 ORDER BY id DESC LIMIT 5000').map((t) => '/t/' + t.id), ...db.all("SELECT id FROM jobs WHERE status='live' AND expires>? LIMIT 5000", now()).map((t) => '/jobs/' + t.id), ...db.all("SELECT id FROM ads WHERE status='live' AND expires>? LIMIT 5000", now()).map((t) => '/market/' + t.id), ...db.all('SELECT id FROM stories LIMIT 5000').map((t) => '/stories/' + t.id)]; return `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${u.map((x) => `<url><loc>${c.home}${x}</loc></url>`).join('')}</urlset>`; },
+  '/sitemap.xml': (c) => { c.type = 'application/xml'; const u = ['/', '/community', '/quiz', '/jobs', '/market', '/stories', '/contact', '/rules', ...db.all('SELECT id FROM topics WHERE hidden=0 ORDER BY id DESC LIMIT 5000').map((t) => '/t/' + t.id), ...db.all("SELECT id FROM jobs WHERE status='live' AND expires>? LIMIT 5000", now()).map((t) => '/jobs/' + t.id), ...db.all("SELECT id FROM ads WHERE status='live' AND expires>? LIMIT 5000", now()).map((t) => '/market/' + t.id), ...db.all('SELECT id FROM stories LIMIT 5000').map((t) => '/stories/' + t.id)]; return `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${u.map((x) => `<url><loc>${c.home}${x}</loc></url>`).join('')}</urlset>`; },
   '/health': (c) => { db.get('SELECT 1'); c.type = 'text/plain'; return 'ok'; }
 };
 const unread = () => db.get('SELECT count(*) n FROM messages WHERE done=0').n;
@@ -646,6 +679,23 @@ const POST = {
       if (i) { db.run('UPDATE stories SET title=?,cat=?,img=?,body=?,edited=? WHERE id=?', ...v, now(), i); if (old.img !== v[2]) wipe([old.img]); return go(c, '/stories/' + i); }
       go(c, '/stories/' + db.run('INSERT INTO stories(title,cat,img,body,created) VALUES(?,?,?,?,?)', ...v, now()).lastInsertRowid);
     }); },
+  '/quiz': (c, f) => {
+    const d = quizDay(); if (played(c, d)) return go(c, '/quiz');
+    if (f.day !== d.day) { c.status = 409; return quizPage(c, 'A new day don start, so these are new questions. Try them!'); }
+    const a = d.list.map((x, i) => (/^[0-3]$/.test(f['q' + i] || '') ? f['q' + i] : '')).join(''); if (!d.list.length || a.length !== d.list.length) { c.status = 422; return quizPage(c, 'Please answer every question.', f); }
+    limit('quiz:' + c.ip, 1000, HOUR); const score = marks(d, a).filter(Boolean).length;
+    if (c.user) saveScore(c, d, a); else cookie(c, 'hud_q', `${d.day}.${a}`, 86400);
+    db.run('UPDATE quiz_days SET plays=plays+1,total=total+? WHERE day=?', score, d.day); go(c, '/quiz#score');
+  },
+  '/admin/quiz': (c, f) => {
+    boss(c); if (f.do === 'off' || f.do === 'on') { db.run('UPDATE quiz SET off=? WHERE id=?', f.do === 'off' ? 1 : 0, id(f.id)); return quizAdmin(c, { msg: f.do === 'off' ? 'Taken out. It will not be used again.' : 'The question is back in.' }); }
+    try {
+      const line = (v, a, b, n) => need(v, a, b, n).replace(/\n/g, ' '), q = line(f.q, 8, 160, 'The question'), o = ['right', 'w1', 'w2', 'w3'].map((k) => line(f[k], 1, 70, k === 'right' ? 'The right answer' : 'Each wrong answer')), why = line(f.why, 3, 240, 'The short why');
+      if (new Set(o.map((x) => x.toLowerCase())).size !== 4) throw new Stop(422, 'The four answers must be different.');
+      if (f.id) db.run('UPDATE quiz SET q=?,options=?,why=? WHERE id=?', q, JSON.stringify(o), why, id(f.id)); else db.run('INSERT INTO quiz(q,options,why,mine) VALUES(?,?,?,1)', q, JSON.stringify(o), why);
+      return quizAdmin(c, { msg: f.id ? 'Question changed.' : 'Question added. It comes up in the next new quiz.' });
+    } catch (e) { if (!(e instanceof Stop)) throw e; c.status = 422; return quizAdmin(c, { error: e.message, v: f }); }
+  },
   '/admin/letter': async (c, f) => {
     boss(c); const bad = (e) => { c.status = 422; return letterPage(c, { v: f, error: e }); };
     if (f.do === 'stop') { const l = id(f.id); db.run("UPDATE letters SET status='stopped' WHERE id=? AND status='sending'", l); db.run("DELETE FROM letter_to WHERE letter=? AND EXISTS(SELECT 1 FROM letters WHERE id=? AND status='stopped')", l, l); return letterPage(c, { msg: 'Stopped. Emails that already went out cannot be called back.' }); }
