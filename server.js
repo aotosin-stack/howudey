@@ -40,8 +40,10 @@ function jobList({ q = '', place = '', n = 20, p = 1 }) {
   return db.all(`SELECT *,(SELECT count(*) FROM job_comments WHERE job_id=jobs.id AND hidden=0) replies FROM jobs WHERE ${w} ORDER BY created DESC,id DESC LIMIT ? OFFSET ?`, ...a, n + 1, (p - 1) * n);
 }
 // Buy & Sell. Photos are small JPEG files in DATA_DIR/photos; the browser shrinks them before sending.
-const PICS = path.join(DATA, 'photos'), PIC = /^[\w-]{22}\.jpg$/, PIC_MAX = 450e3, PICS_MAX = 700e6; fs.mkdirSync(PICS, { recursive: true });
-const wipe = (names) => { for (const n of names) if (PIC.test(n)) fs.rmSync(path.join(PICS, n), { force: true }); };
+const PICS = path.join(DATA, 'photos'), PIC = /^[\w-]{22}\.jpg$/, PIC_MAX = 450e3, THUMB_MAX = 90e3, KEEP_FREE = Number(E.KEEP_FREE) || 200e6; fs.mkdirSync(PICS, { recursive: true });
+// The real space on the disk. A bigger disk in Render makes more room by itself. New photos stop while there is still space for everything else.
+const space = () => { try { const d = fs.statfsSync(DATA); return { total: d.blocks * d.bsize, used: (d.blocks - d.bfree) * d.bsize, free: d.bavail * d.bsize }; } catch { return null; } };
+const wipe = (names) => { for (const n of names) if (PIC.test(n || '')) fs.rmSync(path.join(PICS, n), { force: true }); };
 // Checks that the file is a real JPEG and removes hidden details such as where the photo was taken.
 function cleanJpeg(b) {
   if (b.length < 100 || b.length > PIC_MAX || b[0] !== 0xff || b[1] !== 0xd8) return null;
@@ -59,7 +61,7 @@ function cleanJpeg(b) {
 function savePhotos(f) {
   const good = [];
   for (let n = 1; n <= 4; n++) { const v = f['photo' + n]; if (!v) continue; const b = /^[\w-]+$/.test(v) && cleanJpeg(Buffer.from(v, 'base64url')); if (!b) throw new Stop(422, 'One photo did not work. Remove it and choose another.'); good.push(b); }
-  if (good.length && fs.readdirSync(PICS).length * 150e3 > PICS_MAX) throw new Stop(422, 'We have no space for photos right now. Post without photos, or try again tomorrow.');
+  const d = good.length && space(); if (d && d.free - good.reduce((n, b) => n + b.length, 0) < KEEP_FREE) { console.error('Photo refused: the disk is nearly full.'); throw new Stop(422, 'We have no space for photos right now. Post without photos, or try again tomorrow.'); }
   return good.map((b) => { const name = crypto.randomBytes(16).toString('base64url') + '.jpg'; fs.writeFileSync(path.join(PICS, name), b, { mode: 0o600 }); return name; });
 }
 const phone = (v) => { let s = str(v, 30).replace(/[\s().-]/g, ''); if (/^0[789]\d{9}$/.test(s)) s = '+234' + s.slice(1); else if (/^234[789]\d{9}$/.test(s)) s = '+' + s; if (!/^\+[1-9]\d{8,14}$/.test(s)) throw new Stop(422, 'Check the WhatsApp number. Use 0803 123 4567, or start with + and your country code.'); return s; };
@@ -267,8 +269,9 @@ const target = (f, kinds) => { const k = pick(f.kind, kinds, 'type'), i = id(f.i
 const listed = (k) => k === 'job' || k === 'ad'; // these have a status; topics and comments have a hidden flag
 const isOpen = (x) => !!x && x.status === 'live' && x.expires > now();
 const visible = (c, k, x) => { if (listed(k) ? x.status !== 'live' : x.hidden || (k === 'comment' && db.get('SELECT hidden FROM topics WHERE id=?', x.topic_id).hidden) || ((k === 'jobtalk' || k === 'adtalk') && !isOpen(db.get(`SELECT status,expires FROM ${TALK[k][2]} WHERE id=?`, x[TALK[k][0]])))) throw new Stop(404, 'That post no dey again.'); };
+const adPics = (i) => { const a = db.get('SELECT photos,thumb FROM ads WHERE id=?', i); return a ? [...JSON.parse(a.photos), a.thumb] : []; };
 function drop(k, i) {
-  const pics = k === 'ad' ? JSON.parse(db.get('SELECT photos FROM ads WHERE id=?', i)?.photos || '[]') : [];
+  const pics = k === 'ad' ? adPics(i) : [];
   db.tx(() => {
     const sub = { topic: 'comment', job: 'jobtalk', ad: 'adtalk' }[k];
     if (sub) for (const x of db.all(`SELECT id FROM ${KIND[sub]} WHERE ${TALK[sub][0]}=?`, i)) { db.run('DELETE FROM votes WHERE kind=? AND target=?', sub, x.id); db.run('DELETE FROM reports WHERE kind=? AND target=?', sub, x.id); }
@@ -366,7 +369,7 @@ function confirmed(c, r) { db.run('UPDATE users SET verified=1 WHERE id=?', r.us
 function adminPage(c, msg, x = {}) {
   const n = (s, ...a) => db.get('SELECT count(*) n FROM ' + s, ...a).n, m = str(c.url.searchParams.get('m'), 100);
   const reports = db.all('SELECT kind,target,count(*) n FROM reports WHERE done=0 GROUP BY kind,target ORDER BY n DESC LIMIT 100').map((r) => { const x = db.get(`SELECT x.*,u.name uname,u.id uid FROM ${KIND[r.kind]} x JOIN users u ON u.id=x.user_id WHERE x.id=?`, r.target); return x && { ...r, uid: x.uid, name: x.uname, hidden: listed(r.kind) ? x.status !== 'live' : x.hidden, text: (x.title || x.body).slice(0, 300), link: TALK[r.kind] ? `${TALK[r.kind][1]}${x[TALK[r.kind][0]]}#c${x.id}` : r.kind === 'job' ? '/jobs/' + x.id : r.kind === 'ad' ? '/market/' + x.id : '/t/' + x.id }; }).filter(Boolean);
-  flush(); return V.admin(c, { msg, m, ...x, visitors: db.get('SELECT count(*) n FROM visit_people WHERE day=?', lagosDay()).n, mail: MAIL?.user, old: db.all('SELECT * FROM messages WHERE done=1 ORDER BY id DESC LIMIT 20'), messages: db.all('SELECT * FROM messages WHERE done=0 ORDER BY id DESC LIMIT 100'), members: m ? db.all(`SELECT * FROM users WHERE email IS NOT NULL AND (${has(['name', 'email'])} OR id IN (SELECT user_id FROM names WHERE ${has(['old'])})) LIMIT 20`, m.toLowerCase(), m.toLowerCase(), m.toLowerCase()).map((u) => ({ ...u, names: db.all('SELECT old,admin,at FROM names WHERE user_id=? ORDER BY id DESC LIMIT 10', u.id) })) : [], reports,
+  flush(); return V.admin(c, { msg, m, ...x, space: space(), keep: KEEP_FREE, visitors: db.get('SELECT count(*) n FROM visit_people WHERE day=?', lagosDay()).n, mail: MAIL?.user, old: db.all('SELECT * FROM messages WHERE done=1 ORDER BY id DESC LIMIT 20'), messages: db.all('SELECT * FROM messages WHERE done=0 ORDER BY id DESC LIMIT 100'), members: m ? db.all(`SELECT * FROM users WHERE email IS NOT NULL AND (${has(['name', 'email'])} OR id IN (SELECT user_id FROM names WHERE ${has(['old'])})) LIMIT 20`, m.toLowerCase(), m.toLowerCase(), m.toLowerCase()).map((u) => ({ ...u, names: db.all('SELECT old,admin,at FROM names WHERE user_id=? ORDER BY id DESC LIMIT 10', u.id) })) : [], reports,
     n: { users: n('users WHERE email IS NOT NULL'), topics: n('topics'), comments: n('comments') + n('story_comments') + n('job_comments') + n('ad_comments'), jobs: n("jobs WHERE status='live' AND expires>?", now()), moods: n('moods WHERE day=?', lagosDay()), subs: n('subscribers WHERE confirmed=1') },
     pending: db.all("SELECT j.*,u.name,u.email FROM jobs j JOIN users u ON u.id=j.user_id WHERE status='pending' ORDER BY j.id LIMIT 100"), pendingAds: db.all("SELECT a.*,u.name,u.email FROM ads a JOIN users u ON u.id=a.user_id WHERE status='pending' ORDER BY a.id LIMIT 100"), stories: db.all('SELECT id,title FROM stories ORDER BY id DESC LIMIT 30') });
 }
@@ -499,8 +502,10 @@ const POST = {
     if (f.ok !== '1') throw new Stop(422, 'Please confirm that your ad follows the selling rules.');
     if (db.get("SELECT count(*) n FROM ads WHERE user_id=? AND status IN ('live','pending') AND (expires IS NULL OR expires>?)", c.user.id, now()).n >= 20) throw new Stop(422, 'You have 20 open ads. Delete one or mark one as sold first.');
     noLinks(c, ...v); limit('ad:' + c.user.id, 10, DAY);
-    const pics = savePhotos(f), live = trusted(c.user.id); let n;
-    try { n = db.run('INSERT INTO ads(user_id,title,cat,price,place,about,phone,photos,status,approved,created,expires) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', c.user.id, ...v, JSON.stringify(pics), live ? 'live' : 'pending', live ? 1 : 0, now(), live ? now() + 30 * DAY : null).lastInsertRowid; } catch (e) { wipe(pics); throw e; }
+    const pics = savePhotos(f), live = trusted(c.user.id); let n, thumb = null;
+    // The small copy is only a help: without it, the lists show the first photo itself.
+    if (pics.length && f.thumb && String(f.thumb).length < THUMB_MAX * 1.4) { try { [thumb] = savePhotos({ photo1: f.thumb }); } catch (e) { if (!(e instanceof Stop)) { wipe(pics); throw e; } } }
+    try { n = db.run('INSERT INTO ads(user_id,title,cat,price,place,about,phone,photos,thumb,status,approved,created,expires) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', c.user.id, ...v, JSON.stringify(pics), thumb, live ? 'live' : 'pending', live ? 1 : 0, now(), live ? now() + 30 * DAY : null).lastInsertRowid; } catch (e) { wipe([...pics, thumb]); throw e; }
     if (live) return go(c, '/market/' + n);
     return V.note(c, 'Ad received', 'We will check it before it goes up. You can follow it on your account page.', ['/account', 'Open my account']);
   }); },
@@ -602,7 +607,7 @@ function dynamic(c) {
   if ((m = /^\/stories\/(\d+)$/.exec(c.path))) return storyPage(c, id(m[1]));
   if ((m = /^\/jobs\/(\d+)$/.exec(c.path))) return jobPage(c, id(m[1]));
   if ((m = /^\/market\/(\d+)$/.exec(c.path))) return adPage(c, id(m[1]));
-  if ((m = /^\/photos\/([\w-]{22}\.jpg)$/.exec(c.path))) { try { const b = fs.readFileSync(path.join(PICS, m[1])); c.type = 'image/jpeg'; c.cache = 'public, max-age=86400'; return b; } catch { throw new Stop(404, 'That photo no dey.'); } }
+  if ((m = /^\/photos\/([\w-]{22}\.jpg)$/.exec(c.path))) { try { const b = fs.readFileSync(path.join(PICS, m[1])); c.type = 'image/jpeg'; c.cache = 'private, max-age=2592000, immutable'; return b; } catch { throw new Stop(404, 'That photo no dey.'); } }
   if ((m = /^\/unsubscribe\/([\w-]{43})$/.exec(c.path))) return V.leave(c, m[1]);
   if ((m = /^\/quiet\/([\w-]{43})$/.exec(c.path))) return V.quiet(c, m[1]);
   if ((m = /^\/subscribed\/([\w-]{43})$/.exec(c.path))) return V.joinList(c, m[1]);
