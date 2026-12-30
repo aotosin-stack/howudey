@@ -34,6 +34,7 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').cat
     const put = (name, v) => { const h = document.createElement('input'); h.type = 'hidden'; h.name = name; h.value = v; f.append(h); };
     const code = (c, q) => c.toDataURL('image/jpeg', q).split(',')[1].replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     // A small copy of the first photo, so lists load fast. The ad also works without it.
+    const src = (p) => p.endsWith('.jpg') ? '/photos/' + p : 'data:image/jpeg;base64,' + p.replace(/-/g, '+').replace(/_/g, '/'); // one the ad already has, or a new one
     let turn = 0;
     const small = () => {
       const me = ++turn; f.querySelectorAll('input[name=thumb]').forEach((x) => x.remove()); if (max === 1 || !list.length) return;
@@ -42,10 +43,10 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').cat
         const k = Math.min(1, Math.max(480 / im.width, 360 / im.height)), w = Math.min(480, Math.round(im.width * k)), h = Math.min(360, Math.round(im.height * k)), c = document.createElement('canvas'); c.width = Math.max(1, w); c.height = Math.max(1, h);
         const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(im, (w - im.width * k) / 2, (h - im.height * k) / 2, im.width * k, im.height * k); put('thumb', code(c, .72));
       };
-      im.src = 'data:image/jpeg;base64,' + list[0].replace(/-/g, '+').replace(/_/g, '/');
+      im.src = src(list[0]);
     };
     const draw = () => {
-      row.replaceChildren(...list.map((p, i) => { const d = document.createElement('div'), b = document.createElement('button'); b.type = 'button'; b.textContent = 'Remove'; b.setAttribute('aria-label', 'Remove photo ' + (i + 1)); b.onclick = () => { list.splice(i, 1); draw(); }; const im = new Image(); im.alt = 'Photo ' + (i + 1); im.src = 'data:image/jpeg;base64,' + p.replace(/-/g, '+').replace(/_/g, '/'); d.append(im, b); return d; }));
+      row.replaceChildren(...list.map((p, i) => { const d = document.createElement('div'), b = document.createElement('button'); b.type = 'button'; b.textContent = 'Remove'; b.setAttribute('aria-label', 'Remove photo ' + (i + 1)); b.onclick = () => { list.splice(i, 1); draw(); }; const im = new Image(); im.alt = 'Photo ' + (i + 1); im.src = src(p); d.append(im, b); return d; }));
       f.querySelectorAll('input[name^=photo]').forEach((x) => x.remove());
       list.forEach((p, i) => put('photo' + (i + 1), p)); small();
     };

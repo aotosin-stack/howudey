@@ -63,6 +63,8 @@ CREATE TABLE IF NOT EXISTS subscribers(email TEXT PRIMARY KEY COLLATE NOCASE, to
   if (!raw.prepare('PRAGMA table_info(users)').all().some((c) => c.name === 'google')) raw.exec('BEGIN; ALTER TABLE users ADD COLUMN google TEXT; CREATE UNIQUE INDEX users_google ON users(google) WHERE google IS NOT NULL; COMMIT');
   // Added later: a small copy of an ad's first photo, for the lists.
   if (!raw.prepare('PRAGMA table_info(ads)').all().some((c) => c.name === 'thumb')) raw.exec('ALTER TABLE ads ADD COLUMN thumb TEXT');
+  // Added later: sellers can edit an ad.
+  if (!raw.prepare('PRAGMA table_info(ads)').all().some((c) => c.name === 'edited')) raw.exec('ALTER TABLE ads ADD COLUMN edited INTEGER');
   const cache = new Map();
   const prep = (sql) => { let s = cache.get(sql); if (!s) cache.set(sql, (s = raw.prepare(sql))); return s; };
   return {

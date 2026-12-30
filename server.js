@@ -250,7 +250,7 @@ const strong = (p, email = '') => {
 function cookie(c, name, val, age) { c.set.push(`${name}=${val}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${PROD ? '; Secure' : ''}`); }
 function signIn(c, userId) { const t = token(); db.run('INSERT INTO sessions VALUES(?,?,?)', sha(t), userId, now() + 30 * DAY); cookie(c, 'hud_s', t, 30 * 86400); }
 const go = (c, to) => { c.redirect = to; };
-const HOME = { '/comment': '/t/', '/poll': '/t/', '/story-comment': '/stories/', '/job-comment': '/jobs/', '/ad-comment': '/market/', '/save': '/jobs/' }, homeOf = (c) => HOME[c.path] && /^\d+$/.test(c.form?.id || '') ? HOME[c.path] + c.form.id : '/';
+const HOME = { '/comment': '/t/', '/poll': '/t/', '/story-comment': '/stories/', '/job-comment': '/jobs/', '/ad-comment': '/market/', '/market/edit': '/market/', '/save': '/jobs/' }, homeOf = (c) => HOME[c.path] && /^\d+$/.test(c.form?.id || '') ? HOME[c.path] + c.form.id : '/';
 const member = (c) => { if (!c.user) { throw Object.assign(new Stop(401, ''), { next: c.method === 'GET' ? c.url.pathname + c.url.search : c.form?.back ? local(c.form.back) : homeOf(c) }); } return c.user; };
 // Posting, voting and contacting sellers need a confirmed email address.
 const full = (c) => { member(c); if (!c.unconfirmed) return c.user; const back = c.method === 'GET' ? c.path : c.form?.back ? local(c.form.back) : homeOf(c); throw Object.assign(new Stop(401, ''), { to: '/confirm?next=' + encodeURIComponent(back) }); };
@@ -321,6 +321,23 @@ function listingTalk(c, f, kind, view) {
     const to = `${at}${i}#c${db.run(`INSERT INTO ${kind}_comments(${col},user_id,body,created) VALUES(?,?,?,?)`, i, c.user.id, body, now()).lastInsertRowid}`;
     tellPeople(c, kind, i, x.title, to, body, x.user_id); go(c, to);
   });
+}
+const adFields = (f) => [need(f.title, 3, 80, 'The title').replace(/\n/g, ' '), pick(f.cat, Object.keys(V.ADCATS), 'category'), need(f.price, 1, 40, 'Price').replace(/\n/g, ' '), pick(f.place, V.ADPLACES, 'location'), need(f.about, 15, 3000, 'The description'), phone(f.phone)];
+// The seller can change an ad that is live, ended or waiting for review.
+const myAd = (c, i) => { const a = db.get('SELECT * FROM ads WHERE id=?', i); if (!a || a.user_id !== c.user.id) throw new Stop(404, 'That ad no dey for your account.'); if (a.status !== 'live' && a.status !== 'pending') throw new Stop(422, 'This ad can no longer be changed. Post a new one.'); return a; };
+function saveAd(c, f, a) {
+  const v = adFields(f); noLinks(c, ...v); limit('adedit:' + c.user.id, 30, HOUR);
+  const had = JSON.parse(a.photos), fresh = [], pics = []; let thumb = null;
+  try {
+    // A photo is either the name of one the ad already has, or a new picture.
+    for (let n = 1; n <= 4; n++) { const x = String(f['photo' + n] || ''); if (!x) continue; if (PIC.test(x)) { if (had.includes(x) && !pics.includes(x)) pics.push(x); continue; } const [p] = savePhotos({ photo1: x }); fresh.push(p); pics.push(p); }
+    if (pics.length && pics[0] === had[0]) thumb = a.thumb;
+    if (pics.length && f.thumb && !(thumb && pics[0] === had[0]) && String(f.thumb).length < THUMB_MAX * 1.4) { try { [thumb] = savePhotos({ photo1: f.thumb }); fresh.push(thumb); } catch (e) { if (!(e instanceof Stop)) throw e; } }
+    // A new seller's changed words or pictures are checked again. A new price, place or number goes up at once.
+    const same = v[0] === a.title && v[1] === a.cat && v[4] === a.about && JSON.stringify(pics) === a.photos, status = a.status === 'live' && !same && c.user.role !== 'admin' && !trusted(c.user.id) ? 'pending' : a.status;
+    db.run('UPDATE ads SET title=?,cat=?,price=?,place=?,about=?,phone=?,photos=?,thumb=?,status=?,edited=? WHERE id=?', ...v, JSON.stringify(pics), thumb, status, now(), a.id);
+    wipe([...had, a.thumb].filter((x) => x && x !== thumb && !pics.includes(x))); return status;
+  } catch (e) { wipe(fresh); throw e; }
 }
 const STORIES = 'SELECT s.*,(SELECT count(*) FROM story_comments WHERE story_id=s.id AND hidden=0) replies FROM stories s ORDER BY s.id DESC LIMIT ';
 const me = (c, x = {}) => V.account(c, { ...x, wait: nameWait(c.user.id), saved: db.all("SELECT j.* FROM saves s JOIN jobs j ON j.id=s.job_id WHERE s.user_id=? AND j.status='live' ORDER BY j.id DESC", c.user.id), jobs: db.all('SELECT * FROM jobs WHERE user_id=? ORDER BY id DESC LIMIT 50', c.user.id), topics: db.all('SELECT id,title FROM topics WHERE user_id=? ORDER BY id DESC LIMIT 50', c.user.id), ads: db.all('SELECT * FROM ads WHERE user_id=? ORDER BY id DESC LIMIT 50', c.user.id).map((x) => ({ ...x, status: x.status === 'live' && x.expires < now() ? 'expired' : x.status })) });
@@ -498,7 +515,7 @@ const POST = {
     return V.note(c, 'Job received', 'We will check it before it goes up. You can follow its status on your account page.', ['/account', 'Open my account']);
   }); },
   '/market/new': (c, f) => { full(c); return again(c, (e) => V.newAd(c, f, e), () => {
-    const v = [need(f.title, 3, 80, 'The title').replace(/\n/g, ' '), pick(f.cat, Object.keys(V.ADCATS), 'category'), need(f.price, 1, 40, 'Price').replace(/\n/g, ' '), pick(f.place, V.ADPLACES, 'location'), need(f.about, 15, 3000, 'The description'), phone(f.phone)];
+    const v = adFields(f);
     if (f.ok !== '1') throw new Stop(422, 'Please confirm that your ad follows the selling rules.');
     if (db.get("SELECT count(*) n FROM ads WHERE user_id=? AND status IN ('live','pending') AND (expires IS NULL OR expires>?)", c.user.id, now()).n >= 20) throw new Stop(422, 'You have 20 open ads. Delete one or mark one as sold first.');
     noLinks(c, ...v); limit('ad:' + c.user.id, 10, DAY);
@@ -508,6 +525,10 @@ const POST = {
     try { n = db.run('INSERT INTO ads(user_id,title,cat,price,place,about,phone,photos,thumb,status,approved,created,expires) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', c.user.id, ...v, JSON.stringify(pics), thumb, live ? 'live' : 'pending', live ? 1 : 0, now(), live ? now() + 30 * DAY : null).lastInsertRowid; } catch (e) { wipe([...pics, thumb]); throw e; }
     if (live) return go(c, '/market/' + n);
     return V.note(c, 'Ad received', 'We will check it before it goes up. You can follow it on your account page.', ['/account', 'Open my account']);
+  }); },
+  '/market/edit': (c, f) => { full(c); const a = myAd(c, id(f.id)); return again(c, (e) => V.newAd(c, { ...f, id: a.id }, e, a), () => {
+    if (saveAd(c, f, a) === 'live') return go(c, '/market/' + a.id);
+    return V.note(c, 'Changes saved', 'We will check them before your ad goes up again. You can follow it on your account page.', ['/account', 'Open my account']);
   }); },
   '/market/status': (c, f) => {
     member(c); const i = id(f.id), x = db.get('SELECT * FROM ads WHERE id=? AND user_id=?', i, c.user.id); if (!x) throw new Stop(404, 'That ad no dey.');
@@ -606,6 +627,7 @@ function dynamic(c) {
   if ((m = /^\/stories\/(\d+)\/edit$/.exec(c.path))) { boss(c); const x = db.get('SELECT * FROM stories WHERE id=?', id(m[1])); if (!x) throw new Stop(404, 'That story no dey again.'); return V.editStory(c, x); }
   if ((m = /^\/stories\/(\d+)$/.exec(c.path))) return storyPage(c, id(m[1]));
   if ((m = /^\/jobs\/(\d+)$/.exec(c.path))) return jobPage(c, id(m[1]));
+  if ((m = /^\/market\/(\d+)\/edit$/.exec(c.path))) { full(c); const a = myAd(c, id(m[1])); return V.newAd(c, { ...a, ...Object.fromEntries(JSON.parse(a.photos).map((x, n) => ['photo' + (n + 1), x])) }, '', a); }
   if ((m = /^\/market\/(\d+)$/.exec(c.path))) return adPage(c, id(m[1]));
   if ((m = /^\/photos\/([\w-]{22}\.jpg)$/.exec(c.path))) { try { const b = fs.readFileSync(path.join(PICS, m[1])); c.type = 'image/jpeg'; c.cache = 'private, max-age=2592000, immutable'; return b; } catch { throw new Stop(404, 'That photo no dey.'); } }
   if ((m = /^\/unsubscribe\/([\w-]{43})$/.exec(c.path))) return V.leave(c, m[1]);
@@ -651,7 +673,7 @@ async function handle(req, res) {
       let from; try { from = new URL(req.headers.origin).host; } catch { /* none */ }
       if (from !== host) throw new Stop(403, 'This form came from another site. Open HowUDey and try again.');
       if (!Object.hasOwn(POST, c.path)) throw new Stop(404, 'That page no dey.');
-      c.form = await readForm(req, c.path === '/market/new' && c.user ? 27e5 : c.path === '/admin/story' && c.user?.role === 'admin' ? 8e5 : 1e5); out = await POST[c.path](c, c.form);
+      c.form = await readForm(req, (c.path === '/market/new' || c.path === '/market/edit') && c.user ? 27e5 : c.path === '/admin/story' && c.user?.role === 'admin' ? 8e5 : 1e5); out = await POST[c.path](c, c.form);
     } else throw new Stop(405, 'Not allowed.');
   } catch (e) {
     if (!(e instanceof Stop)) { console.error(new Date().toISOString(), req.method, c.path, e); e = new Stop(500, 'Something spoil for our side. Try again soon.'); }
