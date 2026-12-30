@@ -22,7 +22,7 @@ const hits = new Map();
 // Many Nigerian mobile users share one IP address, so per-IP limits are deliberately loose.
 function limit(key, max, ms) { const t = now(); let h = hits.get(key); if (!h || h.until < t) hits.set(key, (h = { n: 0, until: t + ms })); if (++h.n > max) throw new Stop(429, 'Small small. You are doing that too fast. Try again later.'); }
 
-const F = 't.id,t.user_id,t.cat,t.title,t.body,t.poll,t.hidden,t.created,u.name,u.role,(SELECT count(*) FROM votes WHERE kind=\'topic\' AND target=t.id) votes,(SELECT count(*) FROM comments WHERE topic_id=t.id AND hidden=0) replies,EXISTS(SELECT 1 FROM votes WHERE kind=\'topic\' AND target=t.id AND user_id=?) mine';
+const F = 't.id,t.user_id,t.cat,t.title,t.body,t.poll,t.hidden,t.created,t.edited,u.name,u.role,(SELECT count(*) FROM votes WHERE kind=\'topic\' AND target=t.id) votes,(SELECT count(*) FROM comments WHERE topic_id=t.id AND hidden=0) replies,EXISTS(SELECT 1 FROM votes WHERE kind=\'topic\' AND target=t.id AND user_id=?) mine';
 const uid = (c) => c.user ? c.user.id : 0;
 const has = (cols) => '(' + cols.map((x) => `instr(lower(${x}),?)>0`).join(' OR ') + ')';
 function topics(c, { cat = '', q = '', sort = 'hot', n = 20, p = 1 }) {
@@ -314,12 +314,29 @@ function adPage(c, i, error, draft) {
 }
 // Anybody can read these comments, so phone numbers and email addresses stay out: buyers use the Chat button, and people apply through the job post.
 const PHONE = /(?:(?<![\d,.])(?:\+|00)[\s.-]?[1-9](?:[\s().-]*\d){8,13}|(?<!\d)(?:234[\s.-]*|0[\s.-]*)[789][\s.-]*[01](?:[\s.-]*\d){8})(?!\d)/;
+const noContacts = (c, kind, body) => { if (c.user.role !== 'admin' && (PHONE.test(body.normalize('NFKC')) || /[^\s@]+@[^\s@]+\.[^\s@]+/.test(body))) throw new Stop(422, 'Everybody can read comments, so please remove the phone number or email address. ' + (kind === 'job' ? 'Apply through the job post.' : 'Buyers can use the Chat button.')); };
+// People can change their own discussions and comments. The page then shows that the text was edited. A quick vote stays as it was, because people have voted on it.
+function myPost(c, kind, i) {
+  full(c); if (kind !== 'topic' && !Object.hasOwn(TALK, kind)) throw new Stop(404, 'That page no dey.');
+  const x = db.get(`SELECT * FROM ${KIND[kind]} WHERE id=?`, i); if (!x) throw new Stop(404, 'That post no dey again.'); if (x.user_id !== c.user.id) throw new Stop(403, 'That one no be your own.');
+  if (kind.endsWith('talk') && !isOpen(db.get(`SELECT status,expires FROM ${TALK[kind][2]} WHERE id=?`, x[TALK[kind][0]]))) throw new Stop(422, 'Comments are closed here, so this one can no longer be changed.');
+  return x;
+}
+function savePost(c, f, kind, x) {
+  const topic = kind === 'topic', body = need(f.body, 2, topic ? 5000 : 2000, topic ? 'The text' : 'Your comment'), title = topic ? need(f.title, 8, 120, 'The topic').replace(/\n/g, ' ') : '', cat = topic ? pick(f.cat, Object.keys(V.CATS), 'topic area') : '';
+  noLinks(c, title, body); if (kind.endsWith('talk')) noContacts(c, kind.slice(0, -4), body); limit('edit:' + c.user.id, 60, HOUR);
+  if (body !== x.body || (topic && (title !== x.title || cat !== x.cat))) db.tx(() => {
+    if (topic) db.run('UPDATE topics SET title=?,cat=?,body=?,edited=? WHERE id=?', title, cat, body, now(), x.id); else db.run(`UPDATE ${KIND[kind]} SET body=?,edited=? WHERE id=?`, body, now(), x.id);
+    db.run('DELETE FROM reports WHERE kind=? AND target=? AND done=1', kind, x.id); // the new text can be reported again
+  });
+  go(c, topic ? '/t/' + x.id : `${TALK[kind][1]}${x[TALK[kind][0]]}#c${x.id}`);
+}
 function listingTalk(c, f, kind, view) {
   full(c); const i = id(f.id), [col, at, table] = TALK[kind + 'talk'];
   return again(c, (e) => view(c, i, e, f.body), () => {
     const x = db.get(`SELECT title,user_id,status,expires FROM ${table} WHERE id=?`, i); if (!isOpen(x)) throw new Stop(404, kind === 'job' ? 'That job no dey again.' : 'That ad no dey again.');
     const body = need(f.body, 2, 2000, 'Your comment'); noLinks(c, body);
-    if (c.user.role !== 'admin' && (PHONE.test(body.normalize('NFKC')) || /[^\s@]+@[^\s@]+\.[^\s@]+/.test(body))) throw new Stop(422, 'Everybody can read comments, so please remove the phone number or email address. ' + (kind === 'job' ? 'Apply through the job post.' : 'Buyers can use the Chat button.'));
+    noContacts(c, kind, body);
     limit('comment:' + c.user.id, 40, HOUR);
     const to = `${at}${i}#c${db.run(`INSERT INTO ${kind}_comments(${col},user_id,body,created) VALUES(?,?,?,?)`, i, c.user.id, body, now()).lastInsertRowid}`;
     tellPeople(c, kind, i, x.title, to, body, x.user_id); go(c, to);
@@ -508,6 +525,7 @@ const POST = {
   }); },
   '/job-comment': (c, f) => listingTalk(c, f, 'job', jobPage),
   '/ad-comment': (c, f) => listingTalk(c, f, 'ad', adPage),
+  '/edit': (c, f) => { const kind = String(f.kind || ''), x = myPost(c, kind, id(f.id)); return again(c, (e) => V.editPost(c, kind, { ...x, title: f.title, cat: f.cat, body: f.body }, e), () => savePost(c, f, kind, x)); },
   '/vote': (c, f) => { full(c); const [k, i, x] = target(f, ['topic', ...Object.keys(TALK)]); visible(c, k, x); limit('vote:' + c.user.id, 300, HOUR); if (!db.run('DELETE FROM votes WHERE kind=? AND target=? AND user_id=?', k, i, c.user.id).changes) db.run('INSERT INTO votes VALUES(?,?,?)', k, i, c.user.id); go(c, local(f.back)); },
   '/poll': (c, f) => { full(c); const i = id(f.id), t = db.get('SELECT poll,hidden FROM topics WHERE id=?', i), o = Number(f.opt); if (!t || t.hidden || !t.poll || !/^\d$/.test(f.opt) || o >= JSON.parse(t.poll).length) throw new Stop(404, 'That vote no dey.'); db.run('INSERT INTO pollvotes VALUES(?,?,?) ON CONFLICT DO UPDATE SET opt=excluded.opt', i, c.user.id, o); go(c, '/t/' + i); },
   '/report': (c, f) => {
@@ -646,6 +664,7 @@ function dynamic(c) {
   if ((m = /^\/stories\/(\d+)\/edit$/.exec(c.path))) { boss(c); const x = db.get('SELECT * FROM stories WHERE id=?', id(m[1])); if (!x) throw new Stop(404, 'That story no dey again.'); return V.editStory(c, x); }
   if ((m = /^\/stories\/(\d+)$/.exec(c.path))) return storyPage(c, id(m[1]));
   if ((m = /^\/jobs\/(\d+)$/.exec(c.path))) return jobPage(c, id(m[1]));
+  if ((m = /^\/edit\/([a-z]+)\/(\d+)$/.exec(c.path))) return V.editPost(c, m[1], myPost(c, m[1], id(m[2])));
   if ((m = /^\/market\/(\d+)\/edit$/.exec(c.path))) { full(c); const a = myAd(c, id(m[1])), d = draftOf(a); return V.newAd(c, { ...a, ...d, ...Object.fromEntries((d ? d.photos : JSON.parse(a.photos)).map((x, n) => ['photo' + (n + 1), x])) }, '', a); }
   if ((m = /^\/market\/(\d+)$/.exec(c.path))) return adPage(c, id(m[1]));
   if ((m = /^\/photos\/([\w-]{22}\.jpg)$/.exec(c.path))) { try { const b = fs.readFileSync(path.join(PICS, m[1])); c.type = 'image/jpeg'; c.cache = 'private, max-age=2592000, immutable'; return b; } catch { throw new Stop(404, 'That photo no dey.'); } }
