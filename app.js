@@ -68,6 +68,32 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').cat
   }
 }
 
+// The top box on the home page: one story after another. It waits while somebody points at it, and stops for good once they choose.
+{
+  const box = document.querySelector('.hero'), dots = box && box.querySelector('.dots');
+  if (dots) {
+    const all = [...box.querySelectorAll('.slide')], dot = [...dots.querySelectorAll('.dot')], stop = dots.querySelector('.stop');
+    let at = 0, run = !matchMedia('(prefers-reduced-motion: reduce)').matches, wait = false, x0 = null;
+    const load = (n) => { const im = all[n].querySelector('img'); if (im.dataset.src) { im.src = im.dataset.src; delete im.dataset.src; } return im; };
+    const show = (n) => { at = (n + all.length) % all.length; load(at); all.forEach((s, i) => { s.classList.toggle('on', i === at); s.inert = i !== at; dot[i].toggleAttribute('aria-current', i === at); }); };
+    const set = (on) => { run = on; stop.classList.toggle('off', !on); stop.setAttribute('aria-label', on ? 'Stop the changing stories' : 'Start the changing stories'); };
+    dot.forEach((d, i) => { d.onclick = () => { set(false); show(i); }; });
+    stop.onclick = () => { set(!run); if (run) { wait = false; show(at + 1); } };
+    box.onmouseenter = () => { wait = true; }; box.onmouseleave = () => { wait = false; };
+    box.addEventListener('focusin', (e) => { if (e.target !== stop) wait = true; }); box.addEventListener('focusout', () => { wait = false; });
+    box.addEventListener('touchstart', (e) => { x0 = e.touches[0].clientX; }, { passive: true });
+    box.addEventListener('touchend', (e) => { const d = e.changedTouches[0].clientX - x0; if (Math.abs(d) > 45) { set(false); show(at + (d < 0 ? 1 : -1)); } }, { passive: true });
+    set(run); dots.hidden = false;
+    // The next picture is fetched two seconds early, and shown only once it is ready.
+    let left = 6;
+    setInterval(() => {
+      if (!run || wait || document.hidden || box.getBoundingClientRect().bottom < 0) return;
+      const n = (at + 1) % all.length; left--; if (left === 2) load(n);
+      if (left <= 0) { if (load(n).complete || left < -8) { show(n); left = 6; } }
+    }, 1000);
+  }
+}
+
 // Share menu: copy the link, or open the phone's own share list (Instagram, TikTok, Snapchat and the rest).
 document.querySelectorAll('[data-copy]').forEach((b) => {
   b.hidden = false;

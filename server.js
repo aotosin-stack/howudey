@@ -349,7 +349,7 @@ const me = (c, x = {}) => V.account(c, { ...x, wait: nameWait(c.user.id), saved:
 const again = (c, view, fn) => { const bad = (e) => { if (!(e instanceof Stop) || ![422, 429].includes(e.code)) throw e; c.status = e.code; return view(e.message); }; try { const r = fn(); return r instanceof Promise ? r.catch(bad) : r; } catch (e) { return bad(e); } };
 
 const GET = {
-  '/': (c) => { const hot = topics(c, { n: 5 }); return V.home(c, { hot: hot.slice(0, 4), lead: hot[0], mood: moodData(c), jobs: jobList({ n: 3 }).slice(0, 3), ads: adList({ n: 4 }).slice(0, 4), stories: db.all(STORIES + 4) }); },
+  '/': (c) => { const hot = topics(c, { n: 5 }); return V.home(c, { hot: hot.slice(0, 4), lead: hot[0], mood: moodData(c), jobs: jobList({ n: 3 }).slice(0, 3), ads: adList({ n: 4 }).slice(0, 4), stories: db.all(STORIES + 7) }); },
   '/community': (c) => { const s = c.url.searchParams, cat = Object.hasOwn(V.CATS, s.get('c') || '') ? s.get('c') : '', q = str(s.get('q'), 80), sort = s.get('s') === 'new' ? 'new' : 'hot', p = pageNo(c), r = topics(c, { cat, q, sort, p }); return V.community(c, { cat, q, sort, p, topics: r.slice(0, 20), more: r.length > 20 }); },
   '/new': (c) => { full(c); return V.newTopic(c, { cat: c.url.searchParams.get('c') }); },
   '/jobs': (c) => { const s = c.url.searchParams, q = str(s.get('q'), 80), place = V.PLACES.includes(s.get('place')) ? s.get('place') : '', p = pageNo(c), r = jobList({ q, place, p }); return V.jobs(c, { q, place, p, jobs: r.slice(0, 20), more: r.length > 20 }); },
