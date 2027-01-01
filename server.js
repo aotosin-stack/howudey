@@ -103,16 +103,16 @@ const queue = []; let busy = false;
 function later(m) { if (!MAIL || queue.length > 500) return; queue.push(m); if (!busy) next(); }
 async function next() { busy = true; for (let m; (m = queue.shift());) { try { await sendMail(m); } catch (e) { console.error('Email was not sent:', e.message); } } busy = false; }
 const mailKey = (id) => { const u = db.get('SELECT nkey FROM users WHERE id=?', id); if (u.nkey) return u.nkey; const k = token(); db.run('UPDATE users SET nkey=? WHERE id=?', k, id); return k; };
-// Tells the author and the people who commented before. At most one email a day for each discussion, and five a day for each person.
-function tellPeople(c, kind, target, title, url, body, author) {
+// Tells the author and the people who commented before. Each person gets at most one email a day for each discussion, one more when somebody answers their own comment there, and five a day in total.
+function tellPeople(c, kind, target, title, url, body, author, answered) {
   if (!MAIL) return;
-  const t = { topic: 'comments WHERE topic_id', story: 'story_comments WHERE story_id', job: 'job_comments WHERE job_id', ad: 'ad_comments WHERE ad_id' }[kind], ids = new Set(db.all(`SELECT user_id,max(id) m FROM ${t}=? AND hidden=0 GROUP BY user_id ORDER BY m DESC LIMIT 20`, target).map((x) => x.user_id)); if (author) ids.add(author); ids.delete(c.user.id);
+  const t = { topic: 'comments WHERE topic_id', story: 'story_comments WHERE story_id', job: 'job_comments WHERE job_id', ad: 'ad_comments WHERE ad_id' }[kind], ids = new Set(db.all(`SELECT user_id,max(id) m FROM ${t}=? AND hidden=0 GROUP BY user_id ORDER BY m DESC LIMIT 20`, target).map((x) => x.user_id)); if (author) ids.add(author); if (answered) ids.add(answered); ids.delete(c.user.id);
   for (const id of ids) {
-    const u = db.get('SELECT * FROM users WHERE id=? AND verified=1 AND banned=0 AND notify=1 AND email IS NOT NULL', id); if (!u) continue;
-    if (db.get('SELECT 1 FROM notices WHERE user_id=? AND kind=? AND target=? AND at>?', id, kind, target, now() - DAY) || db.get('SELECT count(*) n FROM notices WHERE user_id=? AND at>?', id, now() - DAY).n >= 5) continue;
+    const direct = id === answered, key = direct ? 're:' + kind : kind, u = db.get('SELECT * FROM users WHERE id=? AND verified=1 AND banned=0 AND notify=1 AND email IS NOT NULL', id); if (!u) continue;
+    if (db.get('SELECT 1 FROM notices WHERE user_id=? AND kind=? AND target=? AND at>?', id, key, target, now() - DAY) || db.get('SELECT count(*) n FROM notices WHERE user_id=? AND at>?', id, now() - DAY).n >= 5) continue;
     try { limit('notify', 1000, DAY); } catch { return; }
-    db.run('INSERT INTO notices VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET at=excluded.at', id, kind, target, now());
-    later({ to: u.email, leave: `${c.site}/quiet/${mailKey(id)}`, ...V.replyMail(c.site, { name: u.name, from: c.user.name, title, url: c.site + url, body, kind, own: id === author, stop: `${c.site}/quiet/${mailKey(id)}` }) });
+    db.run('INSERT INTO notices VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET at=excluded.at', id, key, target, now());
+    later({ to: u.email, leave: `${c.site}/quiet/${mailKey(id)}`, ...V.replyMail(c.site, { name: u.name, from: c.user.name, title, url: c.site + url, body, kind, own: id === author, direct, stop: `${c.site}/quiet/${mailKey(id)}` }) });
   }
 }
 // The newsletter goes out slowly, one person at a time, and carries on after a restart.
@@ -264,7 +264,8 @@ const boss = (c) => { if (member(c).role !== 'admin') throw new Stop(404, 'That 
 const KIND = { topic: 'topics', comment: 'comments', job: 'jobs', ad: 'ads', reply: 'story_comments', jobtalk: 'job_comments', adtalk: 'ad_comments' };
 // Every kind of comment: the post it belongs to, and the address of that post.
 const TALK = { comment: ['topic_id', '/t/', 'topics'], reply: ['story_id', '/stories/', 'stories'], jobtalk: ['job_id', '/jobs/', 'jobs'], adtalk: ['ad_id', '/market/', 'ads'] };
-const talkOf = (c, k, i) => db.all(`SELECT x.*,u.name,u.role,(SELECT count(*) FROM votes WHERE kind='${k}' AND target=x.id) votes,EXISTS(SELECT 1 FROM votes WHERE kind='${k}' AND target=x.id AND user_id=?) mine FROM ${KIND[k]} x JOIN users u ON u.id=x.user_id WHERE x.${TALK[k][0]}=? AND (x.hidden=0 OR ?=1 OR x.user_id=?) ORDER BY x.id DESC LIMIT 500`, uid(c), i, c.user?.role === 'admin' ? 1 : 0, uid(c)).reverse();
+// The newest threads first, each one starting with its own first comment. The page shows the threads in the order they began.
+const talkOf = (c, k, i) => db.all(`SELECT x.*,(SELECT w.name FROM ${KIND[k]} y JOIN users w ON w.id=y.user_id WHERE y.id=x.to_id) to_name,u.name,u.role,(SELECT count(*) FROM votes WHERE kind='${k}' AND target=x.id) votes,EXISTS(SELECT 1 FROM votes WHERE kind='${k}' AND target=x.id AND user_id=?) mine FROM ${KIND[k]} x JOIN users u ON u.id=x.user_id WHERE x.${TALK[k][0]}=? AND (x.hidden=0 OR ?=1 OR x.user_id=?) ORDER BY coalesce(x.root,x.id) DESC,x.id LIMIT 500`, uid(c), i, c.user?.role === 'admin' ? 1 : 0, uid(c));
 const target = (f, kinds) => { const k = pick(f.kind, kinds, 'type'), i = id(f.id), x = db.get(`SELECT * FROM ${KIND[k]} WHERE id=?`, i); if (!x) throw new Stop(404, 'That post no dey again.'); return [k, i, x]; };
 const listed = (k) => k === 'job' || k === 'ad'; // these have a status; topics and comments have a hidden flag
 const isOpen = (x) => !!x && x.status === 'live' && x.expires > now();
@@ -289,33 +290,33 @@ function erase(who, posts) {
   for (const k of ['ad', 'job']) for (const a of db.all(`SELECT id FROM ${KIND[k]} WHERE user_id=?`, u)) drop(k, a.id);
   db.tx(() => { for (const t of ['saves', 'votes', 'pollvotes', 'reports', 'sessions', 'resets', 'confirms', 'notices', 'messages', 'names', 'quiz_scores']) db.run(`DELETE FROM ${t} WHERE user_id=?`, u); db.run('DELETE FROM subscribers WHERE email=?', who.email); db.run('DELETE FROM letter_to WHERE email=?', who.email); db.run("UPDATE users SET email=NULL,pass=NULL,nkey=NULL,google=NULL,name='Former member '||id WHERE id=?", u); });
 }
-function topicPage(c, i, error, draft) {
+function topicPage(c, i, error, draft, to) {
   const t = db.get(`SELECT ${F} FROM topics t JOIN users u ON u.id=t.user_id WHERE t.id=?`, uid(c), i);
   if (!t || (t.hidden && c.user?.role !== 'admin' && t.user_id !== uid(c))) throw new Stop(404, 'That gist no dey again.');
   const comments = talkOf(c, 'comment', i);
   let poll = null;
   if (t.poll) { const o = JSON.parse(t.poll); poll = { opts: o, counts: o.map(() => 0), mine: db.get('SELECT opt FROM pollvotes WHERE topic_id=? AND user_id=?', i, uid(c))?.opt }; for (const r of db.all('SELECT opt,count(*) n FROM pollvotes WHERE topic_id=? GROUP BY opt', i)) poll.counts[r.opt] = r.n; }
-  return V.topic(c, { t, comments, poll, error, draft });
+  return V.topic(c, { t, comments, poll, error, draft, to });
 }
-function storyPage(c, i, error, draft) {
+function storyPage(c, i, error, draft, to) {
   const s = db.get('SELECT * FROM stories WHERE id=?', i); if (!s) throw new Stop(404, 'That story no dey again.');
   const comments = talkOf(c, 'reply', i);
-  return V.story(c, s, { comments, error, draft });
+  return V.story(c, s, { comments, error, draft, to });
 }
 // The owner and the admin can still open a job or an ad that is not public.
 const canOpen = (c, x) => { if (!x || (x.status !== 'live' && !(c.user && (c.user.role === 'admin' || c.user.id === x.user_id)))) throw new Stop(404, 'That page no dey.'); return x; };
-function jobPage(c, i, error, draft) {
+function jobPage(c, i, error, draft, to) {
   const j = db.get('SELECT j.*,u.role FROM jobs j JOIN users u ON u.id=j.user_id WHERE j.id=?', i); if (j && j.status === 'live' && j.expires < now()) j.status = 'closed'; canOpen(c, j);
-  return V.job(c, { j, saved: !!db.get('SELECT 1 FROM saves WHERE user_id=? AND job_id=?', uid(c), i), comments: talkOf(c, 'jobtalk', i), error, draft });
+  return V.job(c, { j, saved: !!db.get('SELECT 1 FROM saves WHERE user_id=? AND job_id=?', uid(c), i), comments: talkOf(c, 'jobtalk', i), error, draft, to });
 }
-function adPage(c, i, error, draft) {
+function adPage(c, i, error, draft, to) {
   const a = db.get('SELECT a.*,u.name,u.created joined FROM ads a JOIN users u ON u.id=a.user_id WHERE a.id=?', i); if (a && a.status === 'live' && a.expires < now()) a.status = 'expired'; canOpen(c, a);
-  return V.ad(c, a, { comments: talkOf(c, 'adtalk', i), error, draft });
+  return V.ad(c, a, { comments: talkOf(c, 'adtalk', i), error, draft, to });
 }
 // Anybody can read these comments, so phone numbers and email addresses stay out: buyers use the Chat button, and people apply through the job post.
 const PHONE = /(?:(?<![\d,.])(?:\+|00)[\s.-]?[1-9](?:[\s().-]*\d){8,13}|(?<!\d)(?:234[\s.-]*|0[\s.-]*)[789][\s.-]*[01](?:[\s.-]*\d){8})(?!\d)/;
 // A slow network makes people press the button again. The same words from the same person within ten minutes count once.
-const twice = (c, table, col, i, body) => db.get(`SELECT id FROM ${table} WHERE ${col}=? AND user_id=? AND body=? AND created>? ORDER BY id DESC LIMIT 1`, i, c.user.id, body, now() - 6e5)?.id;
+const twice = (c, table, col, i, body, to) => db.get(`SELECT id FROM ${table} WHERE ${col}=? AND user_id=? AND body=? AND created>?${to === undefined ? '' : ' AND to_id IS ?'} ORDER BY id DESC LIMIT 1`, i, c.user.id, body, now() - 6e5, ...(to === undefined ? [] : [to]))?.id;
 const noContacts = (c, kind, body) => { if (c.user.role !== 'admin' && (PHONE.test(body.normalize('NFKC')) || /[^\s@]+@[^\s@]+\.[^\s@]+/.test(body))) throw new Stop(422, 'Everybody can read comments, so please remove the phone number or email address. ' + (kind === 'job' ? 'Apply through the job post.' : 'Buyers can use the Chat button.')); };
 // People can change their own discussions and comments. The page then shows that the text was edited. A quick vote stays as it was, because people have voted on it.
 function myPost(c, kind, i) {
@@ -333,15 +334,20 @@ function savePost(c, f, kind, x) {
   });
   go(c, topic ? '/t/' + x.id : `${TALK[kind][1]}${x[TALK[kind][0]]}#c${x.id}`);
 }
+// Saves a comment, or an answer to one (f.to). Answers stay in one thread under its first comment, so the page never gets too narrow on a phone.
+function addTalk(c, f, k, i, post, owner) {
+  const [col, at] = TALK[k], table = KIND[k], kind = { comment: 'topic', reply: 'story', jobtalk: 'job', adtalk: 'ad' }[k], body = need(f.body, 2, 2000, f.to ? 'Your reply' : 'Your comment');
+  const p = f.to ? db.get(`SELECT id,root,user_id,hidden FROM ${table} WHERE id=? AND ${col}=?`, id(f.to), i) : null; if (f.to && (!p || p.hidden)) throw new Stop(422, 'The comment you want to answer is no longer there. You can still post yours as a new comment.');
+  const old = twice(c, table, col, i, body, p ? p.id : null); if (old) return go(c, `${at}${i}#c${old}`);
+  noLinks(c, body); if (k.endsWith('talk')) noContacts(c, kind, body); limit('comment:' + c.user.id, 40, HOUR);
+  const to = `${at}${i}#c${db.run(`INSERT INTO ${table}(${col},user_id,body,created,root,to_id) VALUES(?,?,?,?,?,?)`, i, c.user.id, body, now(), p ? p.root || p.id : null, p ? p.id : null).lastInsertRowid}`;
+  tellPeople(c, kind, i, post.title, to, body, owner, p && p.user_id); go(c, to);
+}
 function listingTalk(c, f, kind, view) {
-  full(c); const i = id(f.id), [col, at, table] = TALK[kind + 'talk'];
-  return again(c, (e) => view(c, i, e, f.body), () => {
-    const x = db.get(`SELECT title,user_id,status,expires FROM ${table} WHERE id=?`, i); if (!isOpen(x)) throw new Stop(404, kind === 'job' ? 'That job no dey again.' : 'That ad no dey again.');
-    const body = need(f.body, 2, 2000, 'Your comment'), old = twice(c, kind + '_comments', col, i, body); if (old) return go(c, `${at}${i}#c${old}`); noLinks(c, body);
-    noContacts(c, kind, body);
-    limit('comment:' + c.user.id, 40, HOUR);
-    const to = `${at}${i}#c${db.run(`INSERT INTO ${kind}_comments(${col},user_id,body,created) VALUES(?,?,?,?)`, i, c.user.id, body, now()).lastInsertRowid}`;
-    tellPeople(c, kind, i, x.title, to, body, x.user_id); go(c, to);
+  full(c); const i = id(f.id);
+  return again(c, (e) => view(c, i, e, f.body, f.to), () => {
+    const x = db.get(`SELECT title,user_id,status,expires FROM ${TALK[kind + 'talk'][2]} WHERE id=?`, i); if (!isOpen(x)) throw new Stop(404, kind === 'job' ? 'That job no dey again.' : 'That ad no dey again.');
+    addTalk(c, f, kind + 'talk', i, x, x.user_id);
   });
 }
 const adFields = (f) => [need(f.title, 3, 80, 'The title').replace(/\n/g, ' '), pick(f.cat, Object.keys(V.ADCATS), 'category'), need(f.price, 1, 40, 'Price').replace(/\n/g, ' '), pick(f.place, V.ADPLACES, 'location'), need(f.about, 15, 3000, 'The description'), phone(f.phone)];
@@ -547,17 +553,13 @@ const POST = {
     noLinks(c, title, body, ...o); limit('topic:' + c.user.id, 8, HOUR);
     go(c, '/t/' + db.run('INSERT INTO topics(user_id,cat,title,body,poll,created) VALUES(?,?,?,?,?,?)', c.user.id, cat, title, body, o.length ? JSON.stringify(o) : null, now()).lastInsertRowid);
   }); },
-  '/comment': (c, f) => { full(c); const i = id(f.id); return again(c, (e) => topicPage(c, i, e, f.body), () => {
+  '/comment': (c, f) => { full(c); const i = id(f.id); return again(c, (e) => topicPage(c, i, e, f.body, f.to), () => {
     const t = db.get('SELECT hidden,title,user_id FROM topics WHERE id=?', i); if (!t || t.hidden) throw new Stop(404, 'That gist no dey again.');
-    const body = need(f.body, 2, 2000, 'Your comment'), old = twice(c, 'comments', 'topic_id', i, body); if (old) return go(c, `/t/${i}#c${old}`); noLinks(c, body); limit('comment:' + c.user.id, 40, HOUR);
-    const to = `/t/${i}#c${db.run('INSERT INTO comments(topic_id,user_id,body,created) VALUES(?,?,?,?)', i, c.user.id, body, now()).lastInsertRowid}`;
-    tellPeople(c, 'topic', i, t.title, to, body, t.user_id); go(c, to);
+    addTalk(c, f, 'comment', i, t, t.user_id);
   }); },
-  '/story-comment': (c, f) => { full(c); const i = id(f.id); return again(c, (e) => storyPage(c, i, e, f.body), () => {
+  '/story-comment': (c, f) => { full(c); const i = id(f.id); return again(c, (e) => storyPage(c, i, e, f.body, f.to), () => {
     const t = db.get('SELECT title FROM stories WHERE id=?', i); if (!t) throw new Stop(404, 'That story no dey again.');
-    const body = need(f.body, 2, 2000, 'Your comment'), old = twice(c, 'story_comments', 'story_id', i, body); if (old) return go(c, `/stories/${i}#c${old}`); noLinks(c, body); limit('comment:' + c.user.id, 40, HOUR);
-    const to = `/stories/${i}#c${db.run('INSERT INTO story_comments(story_id,user_id,body,created) VALUES(?,?,?,?)', i, c.user.id, body, now()).lastInsertRowid}`;
-    tellPeople(c, 'story', i, t.title, to, body, 0); go(c, to);
+    addTalk(c, f, 'reply', i, t, 0);
   }); },
   '/job-comment': (c, f) => listingTalk(c, f, 'job', jobPage),
   '/ad-comment': (c, f) => listingTalk(c, f, 'ad', adPage),

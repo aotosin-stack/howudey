@@ -6,6 +6,9 @@ document.addEventListener('submit', (e) => {
 });
 addEventListener('pageshow', () => document.querySelectorAll('form[data-sent]').forEach((f) => delete f.dataset.sent));
 
+// Reply boxes: one open at a time, ready to type in.
+document.addEventListener('toggle', (e) => { const d = e.target; if (!d.open || !d.matches('.rep')) return; document.querySelectorAll('.rep[open]').forEach((x) => { if (x !== d && !x.querySelector('textarea').value.trim()) x.open = false; }); d.querySelector('textarea').focus(); }, true);
+
 // Phone extras: works-offline message, and an offer to put HowUDey on the home screen.
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 {
